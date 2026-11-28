@@ -3865,7 +3865,7 @@ local function ShowLexusVIPMenu()
         end
 
         local function Step_Welcome()
-            Msg.Show(1, "+ +92 [ 03153875433 ]",
+            Msg.Show(1, "LOVELYxHORAA [ @GODXOPGODS ]",
                 "Hi! The premium is now inside Game Settings!\nIMPORTANT: Enable fewer features to avoid lag. Play safe!",
                 function()
                     _G.InitModMenuTab()
