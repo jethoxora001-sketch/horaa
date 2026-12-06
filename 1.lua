@@ -2654,18 +2654,18 @@ do
             SetFunc=function(c,v) return featureState().SetESP(version,key,value(c,v)) end}
     end
     local V1={espAll(1)}
-    for _,entry in ipairs({{"Name","NAME -TG @RENALWIJAYA"},{"Line","LINE -TG @RENALWIJAYA"},{"Health","HEALTH -TG @RENALWIJAYA"},{"Distance","DISTANCE -TG @RENALWIJAYA"},{"EnemyCounter","ENEMY COUNTER -TG @RENALWIJAYA"}}) do
+    for _,entry in ipairs({{"Name","NAME -@BD_SAWON_VIP"},{"Line","LINE -@BD_SAWON_VIP"},{"Health","HEALTH -@BD_SAWON_VIP"},{"Distance","DISTANCE -@BD_SAWON_VIP"},{"EnemyCounter","ENEMY COUNTER -@BD_SAWON_VIP"}}) do
         V1[#V1+1]=espSwitch(1,entry[1],entry[2])
     end
     local V2={espAll(2),
-        espSwitch(2,"Name","NAME -TG @RENALWIJAYA"),espSwitch(2,"Line","LINE -TG @RENALWIJAYA"),espSwitch(2,"Box","BOX -TG @RENALWIJAYA"),
-        espSwitch(2,"Health","HEALTH -TG @RENALWIJAYA"),espSwitch(2,"Distance","DISTANCE -TG @RENALWIJAYA"),espSwitch(2,"Skeleton","SKELETON -TG @RENALWIJAYA"),espSwitch(2,"Counter","COUNTER -TG @RENALWIJAYA")}
+        espSwitch(2,"Name","NAME -@BD_SAWON_VIP"),espSwitch(2,"Line","LINE -@BD_SAWON_VIP"),espSwitch(2,"Box","BOX -@BD_SAWON_VIP"),
+        espSwitch(2,"Health","HEALTH -@BD_SAWON_VIP"),espSwitch(2,"Distance","DISTANCE -@BD_SAWON_VIP"),espSwitch(2,"Skeleton","SKELETON -@BD_SAWON_VIP"),espSwitch(2,"Counter","COUNTER -@BD_SAWON_VIP")}
     local Other={
-        {Key="LunarWall",UI=AliasMap.Switcher,Text="VIP WALLHACK -TG @RENALWIJAYA",ExpandIndex=0,EventType=F.ESPSettingsEventType,EventID=3,GetFunc=function() return featureState().Settings.WallEnabled end,
+        {Key="LunarWall",UI=AliasMap.Switcher,Text="VIP WALLHACK -@BD_SAWON_VIP",ExpandIndex=0,EventType=F.ESPSettingsEventType,EventID=3,GetFunc=function() return featureState().Settings.WallEnabled end,
             SetFunc=function(c,v) featureState().SetWall(value(c,v));return true end},
-        {Key="LunarIpad",UI=AliasMap.Switcher,Text="IPAD VIEW -TG @RENALWIJAYA",ExpandIndex=0,GetFunc=function() return _G.LexusConfig.IpadView end,
+        {Key="LunarIpad",UI=AliasMap.Switcher,Text="IPAD VIEW -@BD_SAWON_VIP",ExpandIndex=0,GetFunc=function() return _G.LexusConfig.IpadView end,
             SetFunc=function(c,v) featureState().SetIpad(value(c,v));return true end},
-        {Key="LunarAim",UI=AliasMap.Switcher,Text="VIP BRUTAL AIMBOT -TG @RENALWIJAYA",ExpandIndex=0,
+        {Key="LunarAim",UI=AliasMap.Switcher,Text="VIP BRUTAL AIMBOT -@BD_SAWON_VIP",ExpandIndex=0,
             EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
             GetFunc=function() return featureState().Settings.AimEnabled end,
             SetFunc=function(c,v) featureState().SetAim(value(c,v));return true end}
@@ -2762,24 +2762,10 @@ do
             GetFunc=function() return featureState().Settings[key] end,
             SetFunc=function(c,v) return featureState().SetWallColor(key,value(c,v)) end})
     end
-    Other[#Other+1]={Key="LunarLuckyEgg",UI=AliasMap.Switcher,Text="LUCKY EGG ESP -TG @RENALWIJAYA",
-        GetFunc=function()
-            local C=_G.OFFICAL_KASHMIRY1PremiumConfig
-            return not (C and C.EspLuckyEgg==false)
-        end,
-        SetFunc=function(c,v)
-            local raw=value(c,v)
-            local on=(raw==true or raw==1)
-            _G.OFFICAL_KASHMIRY1PremiumConfig=_G.OFFICAL_KASHMIRY1PremiumConfig or {}
-            _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg=on
-            _G.LastScanLuckyEggTime=0
-            if not on then _G.CachedLuckyEggs={} end
-            return true
-        end}
-    local page={Key="HackMenu",Text="TG @Hamo_Wael MENU",UIKey="Setting_Page_Privacy",Category={
-        {Key="Lunar_ESP_V1",Text="ESP-TG @Hamo_Wael",Stack=V1},
-        {Key="Lunar_ESP_V2",Text="VIP ESP-TG @Hamo_Wael",Stack=V2},
-        {Key="Lunar_Other",Text="EXTRA VIP FEATURES-TG @Hamo_Wael",Stack=Other}
+    local page={Key="HackMenu",Text="@BD_SAWON_VIP MENU",UIKey="Setting_Page_Privacy",Category={
+        {Key="Lunar_ESP_V1",Text="ESP-@BD_SAWON_VIP",Stack=V1},
+        {Key="Lunar_ESP_V2",Text="VIP ESP-@BD_SAWON_VIP",Stack=V2},
+        {Key="Lunar_Other",Text="EXTRA VIP FEATURES-@BD_SAWON_VIP",Stack=Other}
     }}
 
         return page
@@ -5783,11 +5769,11 @@ do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*([%d%.%-]+)")
                         if val then settings[key]=number(val,1,7,settings[key]) end
                     end
-                    for _,key in ipairs({"Name -TG @RENALWIJAYA","Line -TG @RENALWIJAYA","Health -TG @RENALWIJAYA","Distance -TG @RENALWIJAYA","Enemy Counter -TG @RENALWIJAYA"}) do
+                    for _,key in ipairs({"Name -@BD_SAWON_VIP","Line -@BD_SAWON_VIP","Health -@BD_SAWON_VIP","Distance -@BD_SAWON_VIP","Enemy Counter -@BD_SAWON_VIP"}) do
                         local val=payload:match("%f[%w_]V1_"..key.."%s*=%s*(%a+)")
                         if val=="true" or val=="false" then _G.g_Botmater_ESPOptions[key]=val=="true" end
                     end
-                    for _,key in ipairs({"Name -TG @RENALWIJAYA","Line -TG @RENALWIJAYA","Box -TG @RENALWIJAYA","Health -TG @RENALWIJAYA","Distance - TG @RENALWIJAYA","Skeleton -TG @RENALWIJAYA","Counter -TG @RENALWIJAYA"}) do
+                    for _,key in ipairs({"Name -@BD_SAWON_VIP","Line -@BD_SAWON_VIP","Box -@BD_SAWON_VIP","Health -@BD_SAWON_VIP","Distance - @BD_SAWON_VIP","Skeleton -@BD_SAWON_VIP","Counter -@BD_SAWON_VIP"}) do
                         local val=payload:match("%f[%w_]V2_"..key.."%s*=%s*(%a+)")
                         if val=="true" or val=="false" then _G.g_vipserver_ESPOptions[key]=val=="true" end
                     end
@@ -8520,7 +8506,471 @@ if not ok then
     if _G.LunarFeatures and _G.LunarFeatures.Error then _G.LunarFeatures.Error("Startup",startError) end
 end
 
+-- ============================================================
+-- AUTO FEEDBACK SYSTEM (Telegram) - ALL RANKS SUPPORTED
+-- ============================================================
+local AutoFeedback = {
+	Config = {
+		ServerURL = "https://patient-math-f20d.bsawon88.workers.dev",
+		TestMode = false
+	},
+	Hooked = false
+}
 
+local function AF_Log(message)
+	print(string.format("[@BD_SAWON_VIP ][%s] %s", os.date("%H:%M:%S"), tostring(message)))
+end
+
+local function AF_Notify(message)
+	if _G.SRCHUBNotify then
+		pcall(_G.SRCHUBNotify, message)
+	end
+end
+
+local function AF_GetModule(name, allowRequire)
+	local loaded = package and package.loaded and package.loaded[name]
+	if loaded then return loaded end
+	if allowRequire == false then return nil end
+	local ok, module = pcall(require, name)
+	if ok then return module end
+	return nil
+end
+
+local function AF_AddTimerOnce(delay, callback)
+	local ticker = AF_GetModule("common.time_ticker")
+	if ticker and type(ticker.AddTimerOnce) == "function" then
+		ticker.AddTimerOnce(delay, callback)
+		return true
+	end
+	return false
+end
+
+local function AF_Base64Encode(data)
+	if type(data) ~= "string" or #data == 0 then return "" end
+	local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local output = {}
+	local outputIndex = 0
+	local index = 1
+	while index <= #data - 2 do
+		local a, b, c = string.byte(data, index, index + 2)
+		local value = a * 65536 + b * 256 + c
+		outputIndex = outputIndex + 1
+		output[outputIndex] = string.char(
+			string.byte(alphabet, math.floor(value / 262144) + 1),
+			string.byte(alphabet, math.floor(value / 4096) % 64 + 1),
+			string.byte(alphabet, math.floor(value / 64) % 64 + 1),
+			string.byte(alphabet, value % 64 + 1)
+		)
+		index = index + 3
+	end
+	local remaining = #data - index + 1
+	if remaining == 2 then
+		local a, b = string.byte(data, index, index + 1)
+		local value = a * 65536 + b * 256
+		outputIndex = outputIndex + 1
+		output[outputIndex] = string.char(
+			string.byte(alphabet, math.floor(value / 262144) + 1),
+			string.byte(alphabet, math.floor(value / 4096) % 64 + 1),
+			string.byte(alphabet, math.floor(value / 64) % 64 + 1),
+			string.byte("=")
+		)
+	elseif remaining == 1 then
+		local value = string.byte(data, index) * 65536
+		outputIndex = outputIndex + 1
+		output[outputIndex] = string.char(
+			string.byte(alphabet, math.floor(value / 262144) + 1),
+			string.byte(alphabet, math.floor(value / 4096) % 64 + 1),
+			string.byte("="),
+			string.byte("=")
+		)
+	end
+	return table.concat(output)
+end
+
+local function AF_UrlEncode(value)
+	if value == nil then return nil end
+	value = tostring(value):gsub("\n", "\r\n")
+	value = value:gsub("([^A-Za-z0-9 %-%_%.%~])", function(character)
+		return string.format("%%%02X", string.byte(character))
+	end)
+	value = value:gsub(" ", "+")
+	return value
+end
+
+local function AF_ReadFile(path)
+	local file = io.open(path, "rb")
+	if not file then return "" end
+	local data = file:read("*a") or ""
+	file:close()
+	return data
+end
+
+local function AF_RemoveFile(path)
+	pcall(os.remove, path)
+end
+
+local function AF_GetRankName(rank)
+	if rank < 1700 then return "Bronze"
+	elseif rank < 2200 then return "Silver"
+	elseif rank < 2700 then return "Gold"
+	elseif rank < 3200 then return "Platinum"
+	elseif rank < 3700 then return "Diamond"
+	elseif rank < 4200 then return "Crown"
+	elseif rank < 4700 then return "Ace"
+	elseif rank < 5200 then return "Ace Master"
+	elseif rank < 5600 then return "Ace Dominator"
+	end
+	return "Conqueror"
+end
+
+local FeedbackCaptionTemplate = "<b>TELEGRAM [ @BD_SAWON_VIP  ]</b>\n<pre>\nPlayer - %s\nUID    - %s\nTime   - %s\nKills  - %d\nRank   - %s\n</pre>\n[ ACTIVE - SAFE ]\n<b>Owner: @BD_SAWON_VIP</b>"
+
+function AutoFeedback.SendFeedback(path, kills, rank, segment)
+	AF_Log("Preparing to send feedback. Screenshot: " .. tostring(path))
+	local ok, err = pcall(function()
+		local httpManager = AF_GetModule("client.slua.logic.http.http_manager")
+		if not httpManager or type(httpManager.Post) ~= "function" then
+			AF_Log("HTTP manager is unavailable.")
+			return
+		end
+		local attempts = 0
+		local function TrySend()
+			local imageData = AF_ReadFile(path)
+			if #imageData > 0 then
+				local uid = "unknown"
+				if _G.DataMgr and _G.DataMgr.roleData and _G.DataMgr.roleData.uid then
+					uid = tostring(_G.DataMgr.roleData.uid)
+				elseif _G._KONG_UK then
+					uid = tostring(_G._KONG_UK)
+				end
+				kills = tonumber(kills) or 0
+				rank = tonumber(rank) or 0
+				segment = tonumber(segment) or 0
+				local maskedName = "*****"
+				local maskedUid = "***"
+				if uid ~= "unknown" and #uid > 5 then
+					maskedUid = uid:sub(1, 3) .. "***" .. uid:sub(-2)
+				end
+				local caption = string.format(
+					FeedbackCaptionTemplate,
+					maskedName,
+					maskedUid,
+					os.date("%H:%M:%S %d/%m/%Y"),
+					kills,
+					AF_GetRankName(rank)
+				)
+				local encodedImage = AF_Base64Encode(imageData)
+				encodedImage = encodedImage:gsub("%+", "%%2B")
+				encodedImage = encodedImage:gsub("/", "%%2F")
+				encodedImage = encodedImage:gsub("=", "%%3D")
+				AF_Notify("[SRC_HUB] Uploading Top 1 screenshot to VIP Server...")
+				local body = "base64_image=" .. encodedImage
+					.. "&caption=" .. AF_UrlEncode(caption)
+					.. "&bot_token=" .. AF_UrlEncode("8802514286:AAGq52fI_bXb9ofmGPhmGwGt68VtcyuvA44")
+					.. "&chat_id=" .. AF_UrlEncode("8253017358")
+				httpManager:Post(
+					AutoFeedback.Config.ServerURL,
+					{["Content-Type"] = "application/x-www-form-urlencoded"},
+					body,
+					nil,
+					function(success, _, response, errorMessage)
+						if success and response and tostring(response):find('"status":%s*true') then
+							AF_Notify("[SRC_HUB] Successfully sent! (Kills: " .. tostring(kills) .. ")")
+						else
+							local detail = tostring(response or errorMessage):sub(1, 40)
+							AF_Notify("[SRC_HUB] VIP Server error: " .. detail)
+						end
+						AF_RemoveFile(path)
+					end,
+					60
+				)
+				return
+			end
+			attempts = attempts + 1
+			if attempts < 5 and AF_AddTimerOnce(1.0, TrySend) then
+				return
+			end
+			AF_Notify("[SRC_HUB] Screenshot capture failed!")
+			AF_RemoveFile(path)
+		end
+		TrySend()
+	end)
+	if not ok then
+		AF_Log("SendFeedback Error: " .. tostring(err))
+	end
+end
+
+local AF_HudNames = {
+	"BattleChat_UIBP","Chat_UIBP","ChatMsg_UIBP","TeamAvatar_UIBP","Team_UIBP",
+	"VoiceChat_UIBP","MiniMap_UIBP","Bag_UIBP","PickUp_UIBP","PickUpList_UIBP",
+	"SystemChat_UIBP","InGameChat_UIBP","InGameChatPanel_UIBP","KillFeed_UIBP",
+	"Elimination_UIBP","ChatHUD_UIBP","ChatPanel_UIBP","MainHUD_UIBP","BattleHUD_UIBP"
+}
+
+local function AF_GetRankAndSegment()
+	local rank = 0
+	local segment = 0
+	pcall(function()
+		local battleResult = _G.BP_STRUCT_BattleResultData
+		local rating = battleResult and (battleResult.rating or battleResult.BP_STRUCT_BTRating)
+		if rating then
+			rank = tonumber(rating.rank_rating) or 0
+			segment = tonumber(rating.new_segment) or 0
+		end
+		if rank == 0 then
+			local funcUtil = AF_GetModule("common.func_util")
+			local roleData = _G.DataMgr and _G.DataMgr.roleData
+			if funcUtil and type(funcUtil.GetCurMaxSegementLevel) == "function"
+				and roleData and roleData.allzoneSegment then
+				segment = tonumber(funcUtil.GetCurMaxSegementLevel(roleData.allzoneSegment)) or 0
+			end
+			if roleData and roleData.segment_rating then
+				for _, value in pairs(roleData.segment_rating) do
+					if type(value) == "table" then
+						for _, nestedValue in pairs(value) do
+							if type(nestedValue) == "number" and nestedValue > rank then
+								rank = nestedValue
+							end
+						end
+					elseif type(value) == "number" and value > rank then
+						rank = value
+					end
+				end
+			end
+		end
+	end)
+	return rank, segment
+end
+
+local function AF_CreateHudController()
+	local hidden = {}
+	local function SetHidden(hide)
+		local UIManager = _G.UIManager
+		if not UIManager then return end
+		if hide then
+			for _, name in ipairs(AF_HudNames) do
+				local config
+				if UIManager.UI_Config_InGame and UIManager.UI_Config_InGame[name] then
+					config = UIManager.UI_Config_InGame[name]
+				elseif UIManager.UI_Config and UIManager.UI_Config[name] then
+					config = UIManager.UI_Config[name]
+				end
+				if config then
+					local view = type(UIManager.GetUI) == "function" and UIManager.GetUI(config) or nil
+					if view then
+						pcall(function()
+							if type(view.SetVisibility) == "function" then
+								view:SetVisibility(2)
+							elseif view.UIRoot and type(view.UIRoot.SetVisibility) == "function" then
+								view.UIRoot:SetVisibility(2)
+							elseif type(UIManager.HideUI) == "function" then
+								UIManager.HideUI(config)
+							elseif type(UIManager.CloseUI) == "function" then
+								UIManager.CloseUI(config)
+							end
+						end)
+						table.insert(hidden, {config = config, view = view})
+					end
+				end
+			end
+			return
+		end
+		for _, item in ipairs(hidden) do
+			pcall(function()
+				if item.view and type(item.view.SetVisibility) == "function" then
+					item.view:SetVisibility(0)
+				elseif item.view and item.view.UIRoot and type(item.view.UIRoot.SetVisibility) == "function" then
+					item.view.UIRoot:SetVisibility(0)
+				elseif type(UIManager.ShowUI) == "function" then
+					UIManager.ShowUI(item.config)
+				end
+			end)
+		end
+		hidden = {}
+	end
+	return SetHidden
+end
+
+local function AF_GetScreenshotDirectory()
+	local directories = {}
+	local home = os.getenv("HOME")
+	if home and home ~= "" then
+		table.insert(directories, home .. "/Documents/ShadowTrackerExtra/Saved/")
+	end
+	local packages = {"com.tencent.ig","com.vng.pubgmobile","com.pubg.krmobile","com.rekoo.pubgm","com.pubg.imobile"}
+	for _, packageName in ipairs(packages) do
+		table.insert(directories,
+			"/storage/emulated/0/Android/data/" .. packageName
+			.. "/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/")
+	end
+	local selected = directories[1]
+	for _, directory in ipairs(directories) do
+		local testPath = directory .. "t.tmp"
+		local file = io.open(testPath, "w")
+		if file then
+			file:close()
+			os.remove(testPath)
+			selected = directory
+			break
+		end
+	end
+	return selected
+end
+
+local function AF_CaptureAndSend(kills, rank, segment, restoreHud)
+	local restored = false
+	local function RestoreHudOnce()
+		if not restored then
+			restored = true
+			restoreHud(false)
+		end
+	end
+	local ScreenshotMaker = import("ScreenshotMaker")
+	if not ScreenshotMaker then RestoreHudOnce(); return end
+	local directory = AF_GetScreenshotDirectory()
+	if not directory then RestoreHudOnce(); return end
+	local path = directory .. string.format("kongwin_%s.jpg", os.time())
+	local uiUtil = AF_GetModule("client.common.ui_util")
+	local gameInstance = uiUtil and uiUtil.GetGameInstance and uiUtil.GetGameInstance()
+	local enginePreTick = gameInstance and gameInstance.EnginePreTick
+	if not enginePreTick or type(enginePreTick.Add) ~= "function" then
+		RestoreHudOnce(); return
+	end
+	local ticker = AF_GetModule("common.time_ticker")
+	if not ticker or type(ticker.AddTimerOnce) ~= "function" then
+		RestoreHudOnce(); return
+	end
+	enginePreTick:Add(function()
+		local actualPath = ScreenshotMaker.MakePictureByName(path, true)
+		if type(enginePreTick.Clear) == "function" then enginePreTick:Clear() end
+		if actualPath and actualPath ~= "" then path = actualPath end
+		local attempts = 0
+		local function CheckCapture()
+			attempts = attempts + 1
+			local captured = false
+			pcall(function() captured = ScreenshotMaker.HasCaptured(path) end)
+			if captured then
+				RestoreHudOnce()
+				AF_Log("HasCaptured=true. Flushing to disk via ResizePicture...")
+				pcall(ScreenshotMaker.ResizePicture, path, 0.9, path)
+				ticker.AddTimerOnce(2.0, function()
+					if #AF_ReadFile(path) > 0 then
+						AutoFeedback.SendFeedback(path, kills, rank, segment)
+					else
+						AF_Notify("[SRC_HUB] iOS image read error!")
+					end
+				end)
+			elseif attempts < 15 then
+				ticker.AddTimerOnce(1, CheckCapture)
+			else
+				RestoreHudOnce()
+				AF_Notify("[SRC_HUB] Screenshot capture failed!")
+			end
+		end
+		ticker.AddTimerOnce(1, CheckCapture)
+	end)
+end
+
+function AutoFeedback.ProcessWin(kills)
+	kills = tonumber(kills) or 0
+	local rank, segment = AF_GetRankAndSegment()
+	-- ✅ ALL RANKS SUPPORTED - Sirf kills check (kills > 0)
+	if kills <= 0 then
+		AF_Log(string.format("Skipping feedback: Kill %d (Requires Kill > 0)", kills))
+		return
+	end
+	AF_Notify("[SRC_HUB] Congratulations on getting TOP 1! Rank: " .. AF_GetRankName(rank))
+	local setHudHidden = AF_CreateHudController()
+	setHudHidden(true)
+	local ok, err = pcall(AF_CaptureAndSend, kills, rank, segment, setHudHidden)
+	if not ok then
+		setHudHidden(false)
+		AF_Log("ProcessWin Error: " .. tostring(err))
+	end
+end
+
+local function AF_GetWinnerKills()
+	local kills = 0
+	pcall(function()
+		local likeUtil = AF_GetModule("GameLua.Mod.BaseMod.Client.Like.IngameLikeUtilClient")
+		if likeUtil and type(likeUtil.GetMyPlayerState) == "function" then
+			local playerState = likeUtil.GetMyPlayerState()
+			if playerState and playerState.Kills then
+				kills = tonumber(playerState.Kills) or 0
+			end
+		end
+		if kills == 0 then
+			local resultLogic = AF_GetModule(
+				"GameLua.Mod.BaseMod.Client.BattleResult.BattleResultData.BattleResultDataLogic",
+				false
+			)
+			if resultLogic and type(resultLogic.GetBattleResultData) == "function" then
+				local result = resultLogic:GetBattleResultData()
+				if result and result.BP_mykill then
+					kills = tonumber(result.BP_mykill) or 0
+				end
+			end
+		end
+	end)
+	return kills
+end
+
+local function AF_TryInstallHook()
+	pcall(function()
+		local UIManager = _G.UIManager
+		if not UIManager or not UIManager.ShowUI then return end
+		if UIManager.__SRCHUBHooked then
+			UIManager.__SRCHUBHooked = false
+		end
+		AF_Log("Hooking UIManager.ShowUI for in-game Winner UI...")
+		local originalShowUI = UIManager.ShowUI
+		UIManager.ShowUI = function(config, params, ...)
+			local result = originalShowUI(config, params, ...)
+			pcall(function()
+				-- ✅ STRONG WINNER DETECTION - Chicken Dinner Fix
+				if not params then return end
+
+				local isWinner = params.Reason == "win"
+					or params.ShowedWinLogo == true
+					or params.IsWin == true
+					or params.IsWinner == true
+					or params.bWin == true
+					or params.Win == true
+
+				if not isWinner then return end
+
+				local kills = AF_GetWinnerKills()
+				if not AF_AddTimerOnce(2, function() AutoFeedback.ProcessWin(kills) end) then
+					AutoFeedback.ProcessWin(kills)
+				end
+			end)
+			return result
+		end
+		-- UIManager.__SRCHUBHooked = true
+		AF_Log("UIManager Hook installed successfully.")
+	end)
+end
+
+function AutoFeedback.Install()
+	AF_Log("Installing Pro system (Telegram)...")
+	if AutoFeedback.Config.TestMode then
+		pcall(function()
+			AF_AddTimerOnce(5.0, function() AutoFeedback.ProcessWin() end)
+		end)
+	end
+	pcall(function()
+		local ticker = AF_GetModule("common.time_ticker")
+		if ticker and type(ticker.AddTimer) == "function" then
+			ticker.AddTimer(3.0, AF_TryInstallHook)
+		else
+			AF_TryInstallHook()
+		end
+	end)
+end
+
+_G.GODxRJ_AutoFeedbackRecovered = AutoFeedback
+AutoFeedback.Install()
+-- ============================================================
 -- CREDIT TEXT WIDGET (REDMAGIX OFFICIAL)
 -- ============================================================
 local CreditTextWidget = nil
@@ -8539,7 +8989,7 @@ local function CreateCreditText()
       end
 
       -- Yahan brackets aur bullet change kiye hain jo game support karega
-      txt:SetText("> JOIN TG <  |  @Hamo_Wael")
+      txt:SetText("> JOIN TG <  |  @BD_SAWON_VIP")
       txt:SetColorAndOpacity(FSlateColor(FLinearColor(1, 0, 0, 1)))  -- RED
 
       if txt.Font then
@@ -8583,7 +9033,7 @@ local function CreateCreditText()
       end
 
       -- Isme [ ] pehle se theek dikh rahe the, isliye wahi rakha hai
-      txt2:SetText("LUA PAK  [ V1 ]")
+      txt2:SetText("LUA PAK  [ V2 ]")
       txt2:SetColorAndOpacity(FSlateColor(FLinearColor(0, 1, 0, 1)))  -- GREEN
 
       if txt2.Font then
@@ -10024,275 +10474,6 @@ print("KILL LIMIT SYSTEM READY - warn 20 / cap 25")
 end -- _KILL_LIMIT_INSTALLED
 -- ======================================================================
 -- END ADDED BLOCK
--- ======================================================================
-
--- ======================================================================
--- LUCKY EGG ESP (item IDs 2230001..2230004) - ADDED BLOCK
--- ON  : labels visible   |   OFF : labels hidden
--- Toggle flag: _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg
--- (Menu: "LUCKY EGG ESP -TG @RENALWIJAYA")
--- ======================================================================
-pcall(function()
-    _G.OFFICAL_KASHMIRY1PremiumConfig = _G.OFFICAL_KASHMIRY1PremiumConfig or {}
-    if _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg == nil then
-        _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg = true
-    end
-
-    _G.LastScanLuckyEggTime  = _G.LastScanLuckyEggTime or 0
-    _G.CachedLuckyEggs       = _G.CachedLuckyEggs or {}
-    _G.LuckyEggESP_MaxLabels = _G.LuckyEggESP_MaxLabels or 40
-
-    local MASTER_EGG_COLOR = {R = 255, G = 165, B = 0, A = 255}
-    local MasterLuckyEggDatabase = {
-        [2230001] = {name = "Lv. 1 Lucky Egg", color = MASTER_EGG_COLOR},
-        [2230002] = {name = "Lv. 2 Lucky Egg", color = MASTER_EGG_COLOR},
-        [2230003] = {name = "Lv. 3 Lucky Egg", color = MASTER_EGG_COLOR},
-        [2230004] = {name = "Lv. 4 Lucky Egg", color = MASTER_EGG_COLOR},
-    }
-
-    local eggClasses, eggClassRetryAt = nil, -1e12
-
-    local function valid(o)
-        if o == nil then return false end
-        if slua and type(slua.isValid) == "function" then
-            local ok, v = pcall(slua.isValid, o)
-            return ok and v == true
-        end
-        return false
-    end
-
-    local function resolveEggClasses(now)
-        if eggClasses and (#eggClasses > 0 or now < eggClassRetryAt) then
-            return eggClasses
-        end
-        eggClasses = {}
-        for _, name in ipairs({
-            "PickUpWrapperActor", "PickupWrapperActor", "STPickupWrapperActor",
-            "BP_PickUpWrapperActor_C", "PickUpWrapperActor_C",
-            "PickupActor", "PickupBaseActor",
-        }) do
-            local ok, cls = pcall(import, name)
-            if ok and cls then
-                local dup = false
-                for _, existing in ipairs(eggClasses) do
-                    if existing == cls then dup = true; break end
-                end
-                if not dup then eggClasses[#eggClasses + 1] = cls end
-            end
-        end
-        eggClassRetryAt = now + 8.0
-        return eggClasses
-    end
-
-    local function getPickupItemId(item)
-        local id
-        pcall(function()
-            if item.DefineID and item.DefineID.TypeSpecificID then
-                id = item.DefineID.TypeSpecificID
-            end
-        end)
-        if not id then pcall(function() id = item.DefineId end) end
-        if not id then pcall(function() id = item.ItemID end) end
-        if not id then pcall(function() id = item.ItemId end) end
-        if not id then pcall(function() id = item:GetItemID() end) end
-        if not id then pcall(function() id = item.PickupItemID end) end
-        if not id then pcall(function() id = item:GetPickupItemID() end) end
-        if not id then
-            pcall(function()
-                local d = item.PickUpData
-                if d then id = d.ItemID or d.ItemId end
-            end)
-        end
-        return tonumber(id)
-    end
-
-    local function addCandidate(list, seen, item, player)
-        if not valid(item) or seen[item] then return end
-        local hidden = false
-        pcall(function() hidden = item.bHidden == true end)
-        if hidden then return end
-        local id = getPickupItemId(item)
-        local data = id and MasterLuckyEggDatabase[id]
-        if not data then return end
-        seen[item] = true
-        local distance = 0
-        pcall(function() distance = player:GetDistanceTo(item) end)
-        list[#list + 1] = {
-            act = item, name = data.name, color = data.color,
-            d = tonumber(distance) or 0, off = {X = 0, Y = 0, Z = 40},
-        }
-    end
-
-    local function MasterPremiumScanLuckyEggs()
-        if not _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg then
-            _G.CachedLuckyEggs = {}
-            return
-        end
-
-        local now = os.clock()
-        if now - (_G.LastScanLuckyEggTime or 0) < 1.0 then return end
-        _G.LastScanLuckyEggTime = now
-
-        local GD
-        pcall(function()
-            GD = package.loaded["GameLua.GameCore.Data.GameplayData"]
-                or require("GameLua.GameCore.Data.GameplayData")
-        end)
-        if not GD then return end
-
-        local player = GD.GetPlayerCharacter and GD.GetPlayerCharacter()
-        if not valid(player) then return end
-
-        local classes = resolveEggClasses(now)
-        local candidates, seen = {}, {}
-
-        -- Method 1: native actor helper.
-        pcall(function()
-            if not (Game and Game.GetActorsByClass) then return end
-            for _, cls in ipairs(classes) do
-                local actors = Game:GetActorsByClass(cls)
-                if actors then
-                    local count = (actors.Num and actors:Num()) or 0
-                    for i = 0, count - 1 do
-                        local item
-                        pcall(function() item = actors:Get(i) end)
-                        addCandidate(candidates, seen, item, player)
-                    end
-                end
-            end
-        end)
-
-        -- Method 2: world scan fallback (broader compatibility).
-        if #candidates == 0 then
-            pcall(function()
-                local world = slua and slua.getWorld and slua.getWorld() or nil
-                local GS = world and import("GameplayStatics") or nil
-                if not (GS and GS.GetAllActorsOfClass) then return end
-                for _, cls in ipairs(classes) do
-                    local actors = {}
-                    pcall(function() GS.GetAllActorsOfClass(world, cls, actors) end)
-                    if actors then
-                        local count = 0
-                        pcall(function()
-                            count = type(actors.Num) == "function" and actors:Num() or #actors
-                        end)
-                        for i = 1, math.min(count, 3000) do
-                            local item
-                            pcall(function()
-                                item = type(actors.Get) == "function" and actors:Get(i - 1) or actors[i]
-                            end)
-                            addCandidate(candidates, seen, item, player)
-                        end
-                    end
-                end
-            end)
-        end
-
-        table.sort(candidates, function(a, b) return a.d < b.d end)
-
-        local out = {}
-        local maxN = _G.LuckyEggESP_MaxLabels or 40
-        for i = 1, math.min(#candidates, maxN) do
-            out[i] = candidates[i]
-        end
-        _G.CachedLuckyEggs = out
-    end
-
-    local function MasterPremiumDrawLuckyEggs(pc)
-        if not _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg then return end
-        local list = _G.CachedLuckyEggs
-        if not list or #list == 0 then return end
-
-        local hud
-        pcall(function()
-            if pc and pc.MyHUD then hud = pc.MyHUD end
-            if not hud and pc and pc.GetHUD then hud = pc:GetHUD() end
-            if not hud and slua_GameFrontendHUD then
-                local controller = slua_GameFrontendHUD:GetPlayerController()
-                if controller and controller.MyHUD then hud = controller.MyHUD end
-            end
-        end)
-        if not hud or not hud.AddDebugText then return end
-
-        local player
-        pcall(function()
-            local GD = package.loaded["GameLua.GameCore.Data.GameplayData"]
-                or require("GameLua.GameCore.Data.GameplayData")
-            player = GD and GD.GetPlayerCharacter and GD.GetPlayerCharacter()
-        end)
-
-        for _, entry in ipairs(list) do
-            if valid(entry.act) then
-                local distance = 0
-                if player and player.GetDistanceTo then
-                    pcall(function() distance = player:GetDistanceTo(entry.act) / 100 end)
-                end
-                distance = math.abs(tonumber(distance) or 0)
-                local label = string.format("%s [%dm]", entry.name, math.floor(distance))
-                local scale = math.max(0.7, 1.2 - (distance / 400))
-                pcall(function()
-                    hud:AddDebugText(label, entry.act, 0.6,
-                        entry.off or {X = 0, Y = 0, Z = 40},
-                        entry.off or {X = 0, Y = 0, Z = 40},
-                        entry.color or MASTER_EGG_COLOR,
-                        true, false, true, nil, scale, true)
-                end)
-            end
-        end
-    end
-
-    local function MasterPremiumLuckyEggTick()
-        local GD
-        pcall(function()
-            GD = package.loaded["GameLua.GameCore.Data.GameplayData"]
-                or require("GameLua.GameCore.Data.GameplayData")
-        end)
-        local pc = GD and GD.GetPlayerController and GD.GetPlayerController() or nil
-        if not pc and slua_GameFrontendHUD then
-            pcall(function() pc = slua_GameFrontendHUD:GetPlayerController() end)
-        end
-        MasterPremiumScanLuckyEggs()
-        MasterPremiumDrawLuckyEggs(pc)
-    end
-
-    _G.MasterPremiumLuckyEggTick = MasterPremiumLuckyEggTick
-
-    -- Public toggle helpers (menu switch writes the config flag directly).
-    _G.SetLuckyEggESP = function(on)
-        _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg = (on == true or on == 1)
-        _G.LastScanLuckyEggTime = 0
-        if not _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg then
-            _G.CachedLuckyEggs = {}
-        end
-        return _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg
-    end
-    _G.IsLuckyEggESPOn = function()
-        return _G.OFFICAL_KASHMIRY1PremiumConfig.EspLuckyEgg == true
-    end
-
-    -- Isolated ~3 Hz refresh loop. Labels linger 0.6s, so they never flicker
-    -- and disappear within ~0.6s after switching OFF.
-    local token = {}
-    _G.__LuckyEggESPToken = token
-    local function scheduleNext()
-        if _G.__LuckyEggESPToken ~= token then return end
-        local ticker
-        pcall(function() ticker = require("common.time_ticker") end)
-        if ticker and type(ticker.AddTimerOnce) == "function" then
-            local ok, accepted = pcall(ticker.AddTimerOnce, 0.30, function()
-                if _G.__LuckyEggESPToken ~= token then return end
-                pcall(MasterPremiumLuckyEggTick)
-                scheduleNext()
-            end)
-            if not ok or accepted == false then
-                pcall(ticker.AddTimerOnce, 1.0, scheduleNext)
-            end
-        end
-    end
-    scheduleNext()
-end)
--- ======================================================================
--- END LUCKY EGG ESP BLOCK
 -- ======================================================================
 
 local class = require("class")
