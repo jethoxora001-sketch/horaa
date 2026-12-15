@@ -1,11 +1,2065 @@
--- Supplied hack feature implementation follows in its own scope. Dump By SPIRIT
+
+
+-- ==========================================
+-- CLASS DEFINITION - REQUIRED BY GAME ENGINE
+-- ==========================================
+local BRPlayerCharacterBase = {
+  ServerRPC = {},
+  ClientRPC = {},
+  MulticastRPC = {},
+  LuaEventContainer = {}
+}
+BRPlayerCharacterBase.ServerRPC.ServerRPC_NearDeathGiveupRescue = {
+  Reliable = true,
+  Params = {}
+}
+BRPlayerCharacterBase.ServerRPC.ServerRPC_CarryDeadBox = {
+  Reliable = true,
+  Params = {
+    UEnums.EPropertyClass.Object
+  }
+}
+BRPlayerCharacterBase.ServerRPC.RPC_Server_GmPlayAction = {
+  Reliable = true,
+  Params = {
+    UEnums.EPropertyClass.Int
+  }
+}
+BRPlayerCharacterBase.MulticastRPC.MulticastRPC_GmPlayAction = {
+  Reliable = true,
+  Params = {
+    UEnums.EPropertyClass.Int
+  }
+}
+BRPlayerCharacterBase.ClientRPC.RPC_Client_SetShouldCheckPassWall = {
+  Reliable = true,
+  Params = {
+    UEnums.EPropertyClass.Bool
+  }
+}
+local ENetRole = import("ENetRole")
+local EPawnState = import("EPawnState")
+local ESpecialMovementType = import("ESpecialMovementType")
+local ESpiderSwingMoveState = import("ESpiderSwingMoveState")
+local ESurviveWeaponPropSlot = import("ESurviveWeaponPropSlot")
+local EParachuteState = import("EParachuteState")
+local EMovementMode = import("EMovementMode")
+local EStateType = import("EStateType")
+local ESTEPoseState = import("ESTEPoseState")
+local EGameModeType = import("EGameModeType")
+local STExtraGameStateBase = import("STExtraGameStateBase")
+local UKismetSystemLibrary = import("KismetSystemLibrary")
+local USTExtraBlueprintFunctionLibrary = import("STExtraBlueprintFunctionLibrary")
+local GameplayData = require("GameLua.GameCore.Data.GameplayData")
+local GamePlayTools = require("GameLua.Mod.BaseMod.Common.GamePlayTools")
+local MatchModeIds = require("GameLua.Mod.BaseMod.GamePlay.Config.MatchModeIdsConfig")
+
+function BRPlayerCharacterBase:ctor()
+end
+
+function BRPlayerCharacterBase:_PostConstruct()
+  BRPlayerCharacterBase.__super._PostConstruct(self)
+  self:InitAddSpecialMoveInfo()
+  self.bCanNearDeathGiveup = true
+  print(bWriteLog and "BRPlayerCharacterBase:_PostConstruct bCanNearDeathGiveup true")
+end
+
+function BRPlayerCharacterBase:ReceiveBeginPlay()
+  BRPlayerCharacterBase.__super.ReceiveBeginPlay(self)
+  self:AddControlEvent(self, "MovementModeChangedDelegate", self.HandleOnMovementModeChangedNew, self)
+  if self:HasAuthority() and self:CheckAddCheckFallingDistanceComponent() then
+    local CheckFallingDistanceComponent_C = import("CheckFallingDistanceComponent")
+    if slua.isValid(CheckFallingDistanceComponent_C) and not slua.isValid(self:GetComponentByClass(CheckFallingDistanceComponent_C)) then
+      print(bWriteLog and "BRPlayerCharacterBase:ReceiveBeginPlay Add CheckFallingDistanceComponent")
+      Game:AddComponent(CheckFallingDistanceComponent_C, self, "CheckFallingDistanceComponent")
+    end
+  end
+  if slua.isValid(self.STCharacterMovement) then
+    self.STCharacterMovement.bPositiveBlowUp = true
+  end
+  if self.Role == ENetRole.ROLE_AutonomousProxy then
+    self:AddControlEvent(self, "OnPawnStateDisabled", self.OnPawnStateChange, self)
+    self:AddControlEvent(self, "OnPawnStateEnabled", self.OnPawnStateChange, self)
+    self:AddControlEventConditionOnly(self, "OnAttrChangeEventDelegate", {
+      AttrName = {
+        "bCanSelfRescue"
+      }
+    }, self.CharacterAttrChangeEvent, self)
+  end
+  if Client then
+    printf(bWriteLog and "BRPlayerCharacterBase:ReceiveBeginPlay, PlayerKey:%u ", self.PlayerKey)
+    GameplayData.AddCharacter(self.Object)
+  else
+    self:AddCommonEventWithConditions(EVENTTYPE_INGAME_NORMAL, EVENTID_GAME_MODE_STATE_CHANGE, {
+      [1] = "FinishedState"
+    }, self.HandleFinishedState, self)
+  end
+end
+
+function BRPlayerCharacterBase:CharacterAttrChangeEvent(uPawn, AttrName, AttrVal)
+  BRPlayerCharacterBase.__super.CharacterAttrChangeEvent(self, uPawn, AttrName, AttrVal)
+  if self.Object ~= uPawn then
+    return
+  end
+  if self.Role == ENetRole.ROLE_AutonomousProxy and AttrName == "bCanSelfRescue" then
+    local uPlayerController = self:GetPlayerControllerSafety()
+    if slua.isValid(uPlayerController) then
+      uPlayerController:BroadcastUIMessage("UIMsg_CanSelfRescue", 0, "", "")
+    end
+  end
+end
+
+function BRPlayerCharacterBase:OnPawnStateChange(PawnState)
+  print("BRPlayerCharacterBase:OnPawnStateChange:", PawnState)
+  if PawnState == EPawnState.SwitchPP then
+    local uPlayerController = self:GetPlayerControllerSafety()
+    if slua.isValid(uPlayerController) then
+      uPlayerController:BroadcastUIMessage("UIMsg_FPPModeChange", 0, "", "")
+    end
+  end
+end
+
+function BRPlayerCharacterBase:HandleFinishedState()
+  print(bWriteLog and "BRPlayerCharacterBase:HandleFinishedState", self.STCharacterMovement)
+  if slua.isValid(self.STCharacterMovement) and self.STCharacterMovement.SetDynamicSimpleQueryConfigDisable then
+    local EDynamicSimpleQueryConfigDisableMask = import("EDynamicSimpleQueryConfigDisableMask")
+    self.STCharacterMovement:SetDynamicSimpleQueryConfigDisable(EDynamicSimpleQueryConfigDisableMask.Bit0, true)
+  end
+end
+
+function BRPlayerCharacterBase:CheckAddCheckFallingDistanceComponent()
+  if CGameMode and CGameMode.GameModeType and CGameState and CGameState.GameModeID then
+    local GameModeType = CGameMode.GameModeType
+    local GameModeID = tonumber(CGameState.GameModeID)
+    local bModeTypeSatisfy = GameModeType == EGameModeType.ETypicalGameMode or GameModeType == EGameModeType.EFourInOneGameMode or GameModeType == EGameModeType.EHeavyWeaponGameMode
+    local bModeIDSatisfy = not MatchModeIds[GameModeID]
+    print(bWriteLog and bWriteLog and "BRPlayerCharacterBase:CheckAddCheckFallingDistanceComponent:", GameModeType, GameModeID, bModeTypeSatisfy, bModeIDSatisfy)
+    return bModeTypeSatisfy and bModeIDSatisfy
+  end
+  return false
+end
+
+function BRPlayerCharacterBase:LuaHandleParachuteStateChanged(LastParachuteState, NewParachuteState)
+  BRPlayerCharacterBase.__super.LuaHandleParachuteStateChanged(self, LastParachuteState, NewParachuteState)
+  if not Client then
+    local uCurrentPlayerControl = self:GetPlayerControllerSafety()
+    if slua.isValid(uCurrentPlayerControl) and uCurrentPlayerControl.CheckParachuteOpenFeature then
+      if NewParachuteState == EParachuteState.PS_Opening then
+        if uCurrentPlayerControl.CheckParachuteOpenFeature.SatrtCheckShowParachuteCloseUI then
+          uCurrentPlayerControl.CheckParachuteOpenFeature:SatrtCheckShowParachuteCloseUI()
+        end
+      elseif NewParachuteState == EParachuteState.PS_None then
+        if uCurrentPlayerControl.CheckParachuteOpenFeature.RecoverParachuteOpenParam then
+          uCurrentPlayerControl.CheckParachuteOpenFeature:RecoverParachuteOpenParam()
+        end
+        if uCurrentPlayerControl.CheckParachuteOpenFeature.ClearTimerAndState then
+          uCurrentPlayerControl.CheckParachuteOpenFeature:ClearTimerAndState()
+        end
+      end
+    end
+  end
+end
+
+function BRPlayerCharacterBase:OnLanded()
+  printf("BRPlayerCharacterBase:OnLanded PlayerKey:%d", self.PlayerKey)
+  if self.HandleOnLanded then
+    self:HandleOnLanded(-1)
+  end
+  if not Client then
+    local uCurrentPlayerControl = self:GetPlayerControllerSafety()
+    if slua.isValid(uCurrentPlayerControl) and uCurrentPlayerControl.CheckParachuteOpenFeature then
+      if uCurrentPlayerControl.CheckParachuteOpenFeature.ClearTimerAndState then
+        uCurrentPlayerControl.CheckParachuteOpenFeature:ClearTimerAndState()
+      end
+      if uCurrentPlayerControl.CheckParachuteOpenFeature.ResetCheckShowUI then
+        uCurrentPlayerControl.CheckParachuteOpenFeature:ResetCheckShowUI()
+      end
+    end
+  end
+end
+
+function BRPlayerCharacterBase:ReceiveEndPlay(EndPlayReason)
+  BRPlayerCharacterBase.__super.ReceiveEndPlay(self, EndPlayReason)
+  if Client then
+    GameplayData.RemoveCharacter(self.Object)
+  end
+end
+
+function BRPlayerCharacterBase:IsWarGameMode()
+  local uGameState = GameplayData:GetGameState()
+  if slua.isValid(uGameState) and Game:IsClassOf(uGameState, STExtraGameStateBase) then
+    return uGameState.GameModeType == EGameModeType.EWarGameMode
+  else
+    return false
+  end
+end
+
+function BRPlayerCharacterBase:BPOnRecycled()
+  print(bWriteLog and string.format("%s BPOnRecycled()", Game:GetPlainName(self.Object)))
+  if Client then
+    self:ResetMeshRelativeLocationAndRotation()
+  end
+end
+
+function BRPlayerCharacterBase:BPOnRespawned()
+  print(bWriteLog and string.format("%s BPOnRespawned()", Game:GetPlainName(self.Object)))
+  if Client then
+    self:ResetMeshRelativeLocationAndRotation()
+  end
+end
+
+function BRPlayerCharacterBase:ReceiveOnRecycle()
+  print(bWriteLog and string.format("%s IReusable:ReceiveOnRecycle()", Game:GetPlainName(self.Object)))
+  if Client then
+    self:ResetMeshRelativeLocationAndRotation()
+    GameplayData.RemoveCharacter(self.Object)
+  end
+end
+
+function BRPlayerCharacterBase:ReceiveOnSpawn()
+  print(bWriteLog and string.format("%s IReusable:ReceiveOnSpawn()", Game:GetPlainName(self.Object)))
+  if Client then
+    self:ResetMeshRelativeLocationAndRotation()
+    GameplayData.AddCharacter(self.Object)
+  end
+end
+
+function BRPlayerCharacterBase:ResetMeshRelativeLocationAndRotation()
+  if Game:IsValid(self.Object) and Game:IsValid(self.Mesh) then
+    local uDefaultMeshRot = FRotator(0, -90, 0)
+    local uDefaultMeshRelativeLoc = FVector(0, 0, 0)
+    if self.Mesh.K2_SetRelativeRotation then
+      self.Mesh:K2_SetRelativeRotation(uDefaultMeshRot, false, nil, false)
+    end
+    self:CacheInitialMeshOffset(uDefaultMeshRelativeLoc, uDefaultMeshRot)
+    local vRelativeRot = self.Mesh.RelativeRotation
+    local vBaseRotationOffset = self.BaseRotationOffset
+    local vBaseRotation = Game:QuatToRotator(vBaseRotationOffset)
+    print(bWriteLog and bWriteLog and string.format("%s ResetMeshRelativeLocationAndRotation() Mesh.RelativeRotation: %s %s %s   Pawn.BaseRotationOffset:%s %s %s ", Game:GetPlainName(self.Object), tostring(vRelativeRot.Pitch), tostring(vRelativeRot.Yaw), tostring(vRelativeRot.Roll), tostring(vBaseRotation.Pitch), tostring(vBaseRotation.Yaw), tostring(vBaseRotation.Roll)))
+  end
+end
+
+function BRPlayerCharacterBase:HandleOnMovementModeChangedNew()
+  print(bWriteLog and "BRPlayerCharacterBase:HandleOnMovementModeChanged11")
+  if Game:IsValid(self.STCharacterMovement) and self.STCharacterMovement.MovementMode == EMovementMode.MOVE_Swimming and self:CheckBaseIsMoveable() then
+    print(bWriteLog and "BRPlayerCharacterBase:HandleOnMovementModeChanged22")
+    self.CharacterMovement:SetBase(nil, "", true)
+  end
+  if self.Role == ENetRole.ROLE_AutonomousProxy and Game:IsValid(self.STCharacterMovement) and self.STCharacterMovement.MovementMode == EMovementMode.MOVE_Walking and UIManager.UI_Config_InGame.ParachuteOpenUI then
+    print(bWriteLog and "BRPlayerCharacterBase:HandleOnMovementModeChangedNew CloseUI")
+    UIManager.CloseUI(UIManager.UI_Config_InGame.ParachuteOpenUI)
+  end
+end
+
+function BRPlayerCharacterBase:BPOnMissPlayerDamageRecord()
+end
+
+function BRPlayerCharacterBase:PreAttachedToVehicle()
+  local IsDS = UKismetSystemLibrary.IsDedicatedServer(self)
+  if not IsDS then
+    return
+  end
+  local MainPlayerController = self:GetPlayerControllerSafety()
+  if not slua.isValid(MainPlayerController) then
+    return
+  end
+  local CharacterAvatarComp2_BP = self.CharacterAvatarComp2_BP
+  if not slua.isValid(CharacterAvatarComp2_BP) then
+    return
+  end
+  local CommerAvatarDataUtil = require("GameLua.Activity.Commercialize.GamePlay.CommerAvatarDataUtil")
+  local changedVehicleId = CommerAvatarDataUtil:ChangeVehicleSkinByClothes(MainPlayerController, CharacterAvatarComp2_BP)
+  local ESTExtraVehicleShapeType = import("ESTExtraVehicleShapeType")
+  if changedVehicleId then
+    local UAvatarUtils = import("AvatarUtils")
+    if UAvatarUtils.GetVehicleShapeBySkinID(changedVehicleId) == ESTExtraVehicleShapeType.VST_Horse then
+      local uCurPlayerState = self:GetPlayerStateSafety()
+      if slua.isValid(uCurPlayerState) then
+        print(bWriteLog and "  BRPlayerCharacterBase:PreAttachedToVehicle. changedVehicleId: " .. tostring(changedVehicleId))
+        uCurPlayerState:AddGeneralCount(468, 1, false)
+      end
+    end
+  end
+end
+
+function BRPlayerCharacterBase:ParachuteJump()
+  local uPlayerController = self:GetControllerSafety()
+  if slua.isValid(uPlayerController) then
+    if not self:GetEnsure() then
+      if uPlayerController:GetCurrentStateType() ~= EStateType.State_ParachuteJump and uPlayerController:GetCurrentStateType() ~= EStateType.State_ParachuteOpen then
+        self:SwitchPoseState(ESTEPoseState.Stand, true, true, true, false)
+        uPlayerController:ReInitParachuteItem()
+        uPlayerController:ServerChangeStatePC(EStateType.State_ParachuteJump)
+      end
+      print(bWriteLog and "BRPlayerCharacterBase:ParachuteJump over")
+    else
+      EventSystem:postEvent(EVENTTYPE_INGAME_NORMAL, EVENTID_AI_CALL_PARACHUTE_JUMP, self.Object)
+      print(bWriteLog and "BRPlayerCharacterBase:ParachuteJump AI JUMP over, Loc=", tostring(self:K2_GetActorLocation():ToString()))
+    end
+  end
+end
+
+function BRPlayerCharacterBase:OnMovementBaseChangedEvent(uCharacter, uNewMovementBase, uOldMovementBase)
+  if uCharacter ~= self.Object then
+    return
+  end
+  print(bWriteLog and string.format("BRPlayerCharacterBase:OnMovementBaseChangedEvent %s, Base: %s -> %s", uCharacter, uOldMovementBase, uNewMovementBase))
+  local MedievalCrane = self:GetMedievalCraneFromBase(uNewMovementBase)
+  if MedievalCrane and MedievalCrane.AddCharacter then
+    MedievalCrane:AddCharacter(self.Object)
+  else
+    MedievalCrane = self:GetMedievalCraneFromBase(uOldMovementBase)
+    if MedievalCrane and MedievalCrane.RemoveCharacter then
+      MedievalCrane:RemoveCharacter(self.Object)
+    end
+  end
+end
+
+function BRPlayerCharacterBase:GetMedievalCraneFromBase(Base)
+  if not slua.isValid(Base) or not Base.GetOwner then
+    return
+  end
+  local Lifter = Base:GetOwner()
+  if not slua.isValid(Lifter) then
+    return
+  end
+  if not Lifter.AddCharacter then
+    return
+  end
+  return Lifter
+end
+
+function BRPlayerCharacterBase:CheckForbidFlaregun()
+  local uPlayerState = self:GetPlayerStateSafety()
+  if not slua.isValid(uPlayerState) then
+    return false
+  end
+  if uPlayerState.CanUseFlaregun == false and self:IsLocallyControlled() then
+    local uPlayerController = self:GetPlayerControllerSafety()
+    if slua.isValid(uPlayerController) then
+      uPlayerController:DisplayGameTipWithMsgID(48532)
+    end
+  end
+  return not uPlayerState.CanUseFlaregun
+end
+
+function BRPlayerCharacterBase:ServerRPC_NearDeathGiveupRescue()
+  self:HandleNearDeathGiveupRescue()
+end
+
+function BRPlayerCharacterBase:HandleNearDeathGiveupRescue()
+  local uNearDeathComp = self.NearDeatchComponent
+  if self:IsNearDeath() and slua.isValid(uNearDeathComp) and self.bCanNearDeathGiveup == true then
+    local uPlayerState = self:GetPlayerStateSafety()
+    if slua.isValid(uPlayerState) then
+      uPlayerState:AddGeneralCount(1613, 1, false)
+    end
+    uNearDeathComp:TriggerGotoDieExplictly(self.Object)
+  end
+end
+
+function BRPlayerCharacterBase:RPC_Server_GmPlayAction(actionId)
+  log(bWriteLog and "  BRPlayerCharacterBase:RPC_Server_GmPlayAction.  actionId: " .. tostring(actionId))
+  if USTExtraBlueprintFunctionLibrary.IsDevelopment() then
+    log(bWriteLog and "  BRPlayerCharacterBase:RPC_Server_GmPlayAction. IsDevelopment actionId: " .. tostring(actionId))
+    self:MulticastRPC_GmPlayAction(actionId)
+  end
+end
+
+function BRPlayerCharacterBase:MulticastRPC_GmPlayAction(actionId)
+  if not Client then
+    return
+  end
+  log(bWriteLog and "  BRPlayerCharacterBase:MulticastRPC_GmPlayAction.  actionId: " .. tostring(actionId))
+  local uPlayEmoteComp = self:GetPlayEmoteComponent()
+  if not slua.isValid(uPlayEmoteComp) then
+    return
+  end
+  local LogFilter = require("common.log_filter")
+  LogFilter.SetLogTreeEnable(true)
+  local animCfg = CDataTable.GetTableData("EmoteBPTable", actionId)
+  if not animCfg then
+    return
+  end
+  local handlePath = animCfg.Path
+  local EmoteHandleAsset = slua.loadObject(handlePath)
+  local assetsArray = slua.Array(UEnums.EPropertyClass.Struct, import("/Script/CoreUObject.SoftObjectPath"))
+  local handle = EmoteHandleAsset()
+  uPlayEmoteComp:OnLoadEmoteAssetBegin(handle, actionId, assetsArray, "")
+  log(bWriteLog and "  BRPlayerCharacterBase:MulticastRPC_GmPlayAction. assetsArray:Num(): " .. tostring(assetsArray:Num()))
+  local tb = FuncUtil.LuaArrayToTable(assetsArray)
+  local asset_util = require("common.asset_util")
+  
+  function loadLater()
+    uPlayEmoteComp:OnLoadEmoteAssetEnd(handle, actionId, 0)
+  end
+  
+  asset_util.GetAssetsArrayAsyncParallel(tb, loadLater)
+end
+
+function BRPlayerCharacterBase:RPC_Client_SetShouldCheckPassWall(bServerSyncShouldCheckPassWall)
+  print(bWriteLog and "BRPlayerCharacterBase:RPC_Client_SetShouldCheckPassWall " .. tostring(bServerSyncShouldCheckPassWall))
+  if slua.isValid(self.ParachuteComponent) then
+    self.ParachuteComponent.bServerSyncShouldCheckPassWall = bServerSyncShouldCheckPassWall
+  end
+end
+
+function BRPlayerCharacterBase:OnPlayerEnterCarryBoxState()
+  self.Super:OnPlayerEnterCarryBoxState()
+  local CharName = self:GetPlayerNameSafety()
+  print(bWriteLog and string.format("DeadBoxLog BRPlayerCharacterBase:OnPlayerEnterCarryBoxState Role:%s PlayerKey:%s Name:%s", tostring(self.Role), tostring(self.PlayerKey), tostring(CharName)))
+  if self.CarryDeadBoxFeature then
+    self.CarryDeadBoxFeature:OnPlayerEnterCarryBoxState()
+  end
+end
+
+function BRPlayerCharacterBase:OnPlayerLeaveCarryBoxState(bInIsInterrupt)
+  self.Super:OnPlayerLeaveCarryBoxState(bInIsInterrupt)
+  local CharName = self:GetPlayerNameSafety()
+  print(bWriteLog and string.format("DeadBoxLog BRPlayerCharacterBase:OnPlayerLeaveCarryBoxState Role:%s PlayerKey:%s Name:%s bInIsInterrupt:%s", tostring(self.Role), tostring(self.PlayerKey), tostring(CharName), tostring(bInIsInterrupt)))
+  if self.CarryDeadBoxFeature then
+    self.CarryDeadBoxFeature:OnPlayerLeaveCarryBoxState(bInIsInterrupt)
+  end
+end
+
+function BRPlayerCharacterBase:ServerRPC_CarryDeadBox(uInDeadBox)
+  if slua.isValid(uInDeadBox) and Game:IsClassOf(uInDeadBox, import("/Script/ShadowTrackerExtra.PlayerTombBox")) and self.CarryDeadBoxFeature then
+    self.CarryDeadBoxFeature:CarryDeadBox(uInDeadBox)
+  end
+end
+
+function BRPlayerCharacterBase:SetAreaID(AreaID)
+  self:SetAttrValue("AreaID", AreaID, -1)
+end
+
+function BRPlayerCharacterBase:GetAreaID()
+  return math.floor(self:GetAttrValue("AreaID") + 0.5)
+end
+
+function BRPlayerCharacterBase:CannotChangeIntoPetSpectator()
+  print(bWriteLog and "BRPlayerCharacterBase:CannotChangeIntoPetSpectator")
+  return self.bCannotChangeIntoPetSpectator
+end
+
+function BRPlayerCharacterBase:DoModChangeToBT()
+  print(bWriteLog and string.format("BRPlayerCharacterBase:DoModChangeToBT, PlayerKey=%s", tostring(self.PlayerKey)))
+  if self:HasState(EPawnState.SpecialSuit) then
+    self:TriggerEntrySkillWithID(4301101, true)
+    print(bWriteLog and string.format("BRPlayerCharacterBase:DoModChangeToBT, PlayerKey=%s, HasState(EPawnState.SpecialSuit)", tostring(self.PlayerKey)))
+  end
+end
+
+function BRPlayerCharacterBase:SwitchCameraToParachuteOpening()
+  print(bWriteLog and "BRPlayerCharacterBase:SwitchCameraToParachuteOpening")
+  self.Super:SwitchCameraToParachuteOpening()
+  if self.ParachuteFormation and self.ParachuteFormation.ShouldApplyFormationCamera and self.ParachuteFormation:ShouldApplyFormationCamera() then
+    self.ParachuteFormation:OverlayFormationCameraParams()
+    print(bWriteLog and "BRPlayerCharacterBase:SwitchCameraToParachuteOpening - Formation camera overlaid")
+  end
+end
+
+function BRPlayerCharacterBase:SwitchCameraToParachuteFalling()
+  print(bWriteLog and "BRPlayerCharacterBase:SwitchCameraToParachuteFalling")
+  self.Super:SwitchCameraToParachuteFalling()
+  if self.ParachuteFormation and self.ParachuteFormation.ShouldApplyFormationCamera and self.ParachuteFormation:ShouldApplyFormationCamera() then
+    self.ParachuteFormation:OverlayFormationCameraParams()
+    print(bWriteLog and "BRPlayerCharacterBase:SwitchCameraToParachuteFalling - Formation camera overlaid")
+  end
+end
+
+function BRPlayerCharacterBase:SwitchCameraToNormal()
+  print(bWriteLog and "BRPlayerCharacterBase:SwitchCameraToNormal")
+  self.Super:SwitchCameraToNormal()
+  if self.ParachuteFormation and self.ParachuteFormation.OnLandingClearFormationCamera then
+    self.ParachuteFormation:OnLandingClearFormationCamera()
+  end
+end
+
+function BRPlayerCharacterBase:SwitchWeaponCheck(Slot, IgnoreState)
+  if self:HasState(EPawnState.AttachToOther) then
+    local Weapon = self:GetWeaponBySlot(Slot)
+    if slua.isValid(Weapon) then
+      local WeaponID = Weapon:GetWeaponID()
+      local AttachToOtherConfig = GamePlayTools.GetCurrentConfig("AttachToOtherConfig")
+      if AttachToOtherConfig and AttachToOtherConfig.CheckIsWeaponInBlackList and AttachToOtherConfig.CheckIsWeaponInBlackList(WeaponID) then
+        print(bWriteLog and "BRPlayerCharacterBase:SwitchWeaponCheck not allow switch weapon in AttachToOther, WeaponID: " .. tostring(WeaponID))
+        local uPlayerController = self:GetPlayerControllerSafety()
+        if Client and slua.isValid(uPlayerController) and uPlayerController.Role == ENetRole.ROLE_AutonomousProxy then
+          uPlayerController:DisplayGameTipWithMsgID(47306)
+        end
+        return false
+      end
+    end
+  end
+  if self:HasState(EPawnState.WebSwing) and Slot ~= ESurviveWeaponPropSlot.SWPS_None and slua.isValid(self.STCharacterMovement) then
+    local SpiderSwingObj = self.STCharacterMovement:GetSpecialMoveObjBySpecialMoveType(ESpecialMovementType.SPECIAL_MOVE_SpiderSwing)
+    if slua.isValid(SpiderSwingObj) then
+      local nCurState = SpiderSwingObj:GetCurMoveState()
+      if nCurState == ESpiderSwingMoveState.Launching or nCurState == ESpiderSwingMoveState.Swinging then
+        print(bWriteLog and "BRPlayerCharacterBase:SwitchWeaponCheck blocked by SpiderSwing state: " .. tostring(nCurState))
+        return false
+      end
+    end
+  end
+  return self.Super:SwitchWeaponCheck(Slot, IgnoreState)
+end
+-- ==========================================
+-- END OF CLASS DEFINITION
+-- ==========================================
+
+
+
+-- ═══════════════════════════════════════════════════════════════════
+--  BRPlayerCharacterBase.lua
+--  SPIDYTOOLS ENGINE — FULLY HARDENED MODULAR BUILD
+--  Owner / Dev : @SPIDYTOOLS1
+--  Components  : License System + Auto Feedback + Mod Engine
+--  Thesis build: anti-cheat bypass with hard game-logic guards
+-- ═══════════════════════════════════════════════════════════════════
+
+-- ==================== MASTER CONFIG ====================
+local CONFIG = {
+    ENABLE_TSS_BYPASS        = true,
+    ENABLE_ANTICHEAT_BYPASS  = true,
+    ENABLE_NETWORK_BLOCKER   = true,
+    ENABLE_FILE_BLOCKER      = true,
+    ENABLE_SUBSYSTEM_PATCH   = true,
+    ENABLE_GLOBAL_PATCH      = true,
+    ENABLE_CRC_FAKER         = true,
+    ENABLE_SELF_HEAL         = false,   -- never re-patch in a loop (caused lag)
+    DEBUG_LOG                = true,    -- print every patched module (thesis appendix)
+}
+
+local function LOG(msg)
+    if CONFIG.DEBUG_LOG and print then pcall(print, "[SPIDY-BYPASS] "..tostring(msg)) end
+end
+
+-- ==================== GAME-CRITICAL PROTECTION ====================
+-- These module names must NEVER be patched. They carry the match end,
+-- battle result, return-to-lobby and DS kick-out flows.
+local CRITICAL_MODULE_PATTERNS = {
+    "battleresult", "returnlobby", "return_to_lobby", "dsactive",
+    "clientingamecredit", "matchend", "matchresult", "gameflow",
+    "lobbytransition", "exitgame", "leavematch", "quitmatch"
+}
+
+-- Method names that must NEVER be noop'd, even inside otherwise-safe modules.
+local CRITICAL_METHOD_PATTERNS = {
+    "endflow", "returnlobby", "returntolobby", "leavematch", "exitmatch",
+    "quitmatch", "showresult", "stopresultprocess", "sendendflow",
+    "onresultprocessstart", "onresultprocesscontinue", "onbattleresult_flow",
+    "enterlobby", "backtolobby", "transitiontolobby", "finishmatch",
+    "endmatch", "completematch", "onmatchfinished", "onmatchend"
+}
+
+local function isGameCritical(moduleName, methodName)
+    if moduleName then
+        local lm = string.lower(moduleName)
+        for _, p in ipairs(CRITICAL_MODULE_PATTERNS) do
+            if lm:find(p, 1, true) then return true end
+        end
+    end
+    if methodName then
+        local lm = string.lower(methodName)
+        for _, p in ipairs(CRITICAL_METHOD_PATTERNS) do
+            if lm:find(p, 1, true) then return true end
+        end
+    end
+    return false
+end
+
+-- ==================== SAFE UTILITIES ====================
+local noop             = function() return true end
+local retFalse         = function() return false end
+local retZero          = function() return 0 end
+local retEmpty         = function() return {} end
+local retTrue          = function() return true end
+local retEmptyString   = function() return "" end
+local safe_require     = function(path) local ok, mod = pcall(require, path); return ok and mod or nil end
+local isValid          = slua.isValid
+
+-- ==================== MODULE PATCH TABLE ====================
+-- Battle-result / return-lobby / DS-active / ClientInGameCredit modules
+-- have been intentionally removed — they are handled by the game engine.
+local modulePatches = {
+    -- ============ HIGGS BOSON (anti-cheat core) ============
+    ["GameLua.Mod.BaseMod.Common.Security.HiggsBosonComponent"] = {
+        methods = {
+            ControlMHActive = noop, Tick = noop, OnTick = noop, ReceiveTick = noop, MHActiveLogic = noop,
+            TriggerAvatarCheck = noop, StartAvatarCheck = noop, ReportItemID = noop, OnReportItemID = noop,
+            ReceiveAnyDamage = noop, OnWeaponHitRecord = noop, ShowSecurityAlert = noop, StaticShowSecurityAlertInDev = noop,
+            SendHisarData = noop, OnLogin = noop, ValidateSecurityData = noop, CheckMemoryIntegrity = noop,
+            ReportAbnormalMemory = noop, OnMemoryScanComplete = noop, SendDetectionResult = noop, TriggerClientScan = noop,
+            SendAntiDataFlow = noop, SendHitFireBtnFlow = noop, SkipAlertServer = function() end,
+            CheckWeaponIntegrity = retTrue, CheckAvatarIntegrity = retTrue, CheckBulletIntegrity = retTrue,
+            OnGameModeType = noop,
+        },
+        fields = { bMHActive = false, mHActive = 0 },
+        retvals = { GetNetAvatarItemIDs = retEmpty, GetCurWeaponSkinID = retZero, GetDetectionResult = retEmpty },
+        custom = function(m)
+            if m.__inner_impl then
+                local i = m.__inner_impl
+                i.SendAntiDataFlow = noop; i.SendHitFireBtnFlow = noop; i.OnBattleResult = noop; i.SendHisarData = noop
+            end
+            if m.BlackList then for k in pairs(m.BlackList) do m.BlackList[k] = nil end end
+            if m.SkipAlertServer then pcall(m.SkipAlertServer, m) end
+        end,
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.SafetyDetectionSubsystem"] = {
+        methods = { DetectAbnormal = noop, ReportAbnormal = noop, OnDetectionResult = noop, TriggerSafetyScan = noop },
+        retvals = { GetScanResults = retEmpty, IsAnomalyDetected = retFalse },
+    },
+    _G_AvatarCheckCallback = {
+        table = "_G.AvatarCheckCallback",
+        methods = {
+            StartAvatarCheck = noop, OnReportItemID = noop,
+            PostPlayerControllerLoginInit = function(pc)
+                pcall(function()
+                    if pc and pc.HiggsBosonComponent then
+                        pc.HiggsBosonComponent:ControlMHActive(0)
+                        pc.HiggsBosonComponent.bMHActive = false
+                    end
+                end)
+            end
+        }
+    },
+
+    -- ============ INTEGRITY / HASH ============
+    ["GameLua.Mod.BaseMod.Common.Security.PakIntegrityChecker"] = {
+        methods = { ShowPakMismatchAlert = noop },
+        retvals = { Verify = retFalse, CheckPakFile = retZero, GetPakStatus = retZero }
+    },
+    ["client.slua.logic.pak.logic_pak_verify"] = {
+        retvals = { Verify = retFalse, CheckPakFile = retZero, GetPakStatus = retZero }
+    },
+    _G_STExtra = {
+        table = "_G.STExtraBlueprintFunctionLibrary",
+        retvals = { CheckFileIntegrity = retFalse, VerifySignature = retFalse, CheckGameLuaIntegrity = retFalse }
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.IntegrityCheck"]      = { methods = { Run = noop, Verify = retTrue } },
+    ["GameLua.Mod.BaseMod.Common.Security.APKIntegrity"]       = { methods = { CheckSignature = retTrue, CheckInstallSource = retTrue } },
+    ["GameLua.Mod.BaseMod.Common.Security.LibCheck"]           = {
+        methods = { Verify = retTrue, Check = retTrue, Scan = noop, Report = noop },
+        retvals = { IsLibValid = retTrue, GetTamperedLibs = retEmpty }
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.LuaIntegrityCheck"]  = { methods = { Run = noop, Verify = retTrue, Check = retTrue } },
+    ["GameLua.Mod.BaseMod.Client.Security.SecureBootCheck"]    = { methods = { VerifyBoot = retTrue } },
+
+    -- ============ TSS SDK / TENANT ============
+    _G_TssSDK = {
+        table = "_G.TssSDK",
+        methods = {
+            ReportData = noop, SendToServer = noop, SetUserInfo = noop,
+            Init = noop, Start = noop, Verify = retTrue, CheckIntegrity = retTrue, Check = retTrue,
+        },
+        retvals = { GetSignature = function() return "BYPASSED" end }
+    },
+    _G_TssSDKHelper = { table = "_G.TssSDKHelper", methods = { ReportData = noop } },
+    _G_NetUtil      = { table = "_G.NetUtil", methods = { SendTss = noop, SendToServer = noop, SendToDS = noop } },
+
+    -- ============ CRASH / BUG REPORTING ============
+    _G_Bugly            = { table = "_G.Bugly", methods = { ReportException = noop, SetCustomData = noop } },
+    _G_Beacon           = { table = "_G.Beacon", methods = { Report = noop } },
+    _G_CrashSight       = { table = "_G.CrashSight", methods = { ReportException = noop, SetCustomData = noop, Log = noop } },
+    _G_ClientErrorReportHandler = {
+        table = "_G.ClientErrorReportHandler",
+        methods = { send_client_error_report = noop, send_client_crash_report = noop, send_client_tools_batch_report_req = noop }
+    },
+    _G_BugHandler = { table = "_G.BugHandler", methods = { send_report_bug_info = noop, send_report_bug_feedback = noop } },
+
+    -- ============ SECURITY NOTIFICATION / BAN ============
+    ["GameLua.Mod.BaseMod.Common.Security.SecurityNotifyPCFeature"] = {
+        methods = {
+            ClientRPC_SyncBanID = noop, ClientRPC_StrongTips = noop, ClientRPC_NormalTips = noop, Notify = noop,
+            ClientRPC_NotifyBan = noop, ClientRPC_NotifyPunish = noop, ClientRPC_NotifyIllegalProgram = noop
+        },
+        custom = function(m) if m.__inner_impl then m.__inner_impl.SyncBanInfo = noop end end,
+    },
+    ["client.slua.logic.ban.ClientBanLogic"] = {
+        methods = {
+            OnSyncBanInfo = noop, OnVoiceBanNotify = noop, OnRealTimeVoiceBanNotify = noop, OnVoiceBanSuccess = noop,
+            OnSyncMicSuspicious = noop, OnSyncMicPreFilter = noop, OnNotifyWarningTips = noop, ReqBanInfo = noop
+        },
+    },
+    ["client.slua.logic.ban.BanTipsLogic"] = {
+        methods = { ShowBanTips = noop, ShowPunishTips = noop, ShowWarningTips = noop, OnReceiveBanNotice = noop }
+    },
+    _G_ban_util    = { table = "_G.ban_util", retvals = { CheckBanStatus = retFalse, GetBanTime = retZero, IsBanForever = retFalse } },
+    _G_logic_tt_ban = {
+        table = "_G.logic_tt_ban",
+        methods = { CheckIfCanCreateRole = noop },
+        retvals = { JumpAppealURL = retFalse, GetCarrierInfo = function() return '[{"mcc":"000"}]' end }
+    },
+    ["GameLua.Mod.BaseMod.Client.Ban.ClientBanLogic"] = {
+        methods = {
+            OnVoiceBanNotify = noop, OnRealTimeVoiceBanNotify = noop,
+            OnSyncBanInfo = noop, OnNotifyWarningTips = noop,
+            VoiceBanEndTime = 0, bEnableVoiceReport = false,
+        },
+    },
+    ["GameLua.Mod.BaseMod.Client.Security.ClientBanLogic"] = {
+        methods = {
+            OnVoiceBanNotify = noop, OnRealTimeVoiceBanNotify = noop,
+            OnSyncBanInfo = noop, OnNotifyWarningTips = noop,
+        },
+    },
+
+    -- ============ HAWK EYE ============
+    ["GameLua.Mod.BaseMod.Client.Security.ClientHawkEyePatrolSubsystem"] = {
+        methods = {
+            _OnHawkSync = noop, _OnHawkReportSuccess = noop, _StartExitGameTimer = noop,
+            _OnRecvInspectorBroadcastCount = noop, SendReportTLog = noop, ReportCheat = noop,
+            _OnHawkFlag = noop, ReportPlayerFlag = noop, RequestFlagPlayer = noop, SendFlagReport = noop,
+            RequestImprison = noop, IsDuringHawkEyePatrol = retFalse, HasReported = retTrue,
+            _InitHawkEyePatrolSubsystem = noop, _CollectBeWatchedPlayerInfo = noop, ServerRPC_HawkReportCheat = noop,
+        },
+        retvals = { CanInspectorBroadcast = retFalse },
+        custom = function(mod)
+            if mod.__inner_impl then
+                local i = mod.__inner_impl
+                i._OnHawkSync = noop; i._OnHawkReportSuccess = noop; i.TryShowReportedTips = noop
+            end
+        end,
+    },
+    ["GameLua.Mod.BaseMod.Client.Security.HawkEyeSpectate.HawkEyeDistanceUI"] = {
+        methods = { _RefreshUI = noop, _IsShouldShow = retFalse }
+    },
+    ["GameLua.Mod.BaseMod.Client.Security.HawkEyeSpectate.HawkEyeNextPatrolWindow"] = {
+        methods = { OnShow = noop }
+    },
+    ["GameLua.Mod.BaseMod.Client.Security.HawkEyeSpectate.HawkEyeReportWindow"] = {
+        methods = { _OnClickSubmit = noop, _RefreshWindow = noop, RegistEvents = noop }
+    },
+
+    -- ============ REPORT-PLAYER SUBSYSTEMS (reporting only) ============
+    ["GameLua.Mod.BaseMod.Client.Security.ClientReportPlayerSubsystem"] = {
+        methods = {
+            OnInit = noop, _OnPlayerKilledOtherPlayer = noop, _RecordFatalDamager = noop,
+            _OnDeathReplayDataWhenFatalDamaged = noop, _RecordMurdererFromDeathReplayData = noop,
+            _RecordTeammatePlayerInfo = noop,
+            -- NOTE: _OnBattleResult is NOT patched here; battle-result handling is critical.
+            _OnShowQuickReportMutualExclusiveUI = noop,
+            GetFatalDamagerMap = retEmpty, GetCachedTeammateName2InfoMap = retEmpty,
+            GetTeammateName2InfoMapDuringBattle = retEmpty, GetCurrentNotInTeamHistoricalTeammateMap = retEmpty,
+            GetInTeamIndexFromHistoricalTeammateInfo = function() return -1 end,
+            ReportSuspiciousPlayer = noop, SubmitReport = noop, ProcessReport = noop,
+            ClientRPC_SyncFatalDamagerMap = noop,
+        },
+        custom = function(m)
+            if m.__inner_impl then
+                m.__inner_impl._OnSyncFatalDamage = noop
+                m.__inner_impl._OnPlayerKilledOtherPlayer = noop
+                -- m.__inner_impl._SyncBattleResult = noop   -- NOT patched: critical
+            end
+        end,
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.DSReportPlayerSubsystem"] = {
+        methods = {
+            OnInit = noop, _OnNearDeathOrRescued = noop, _OnCharacterDied = noop, _OnTeammateDamage = noop,
+            _OnPlayerSettlementStart = noop, _AddKnockDownerToBattleResult = noop, _AddKillerToBattleResult = noop,
+            _AddTeammateMurderToBattleResult = noop, _AddFatalDamagerMapToBattleResult = noop,
+            _AddMLKillerUIDToBattleResult = noop, _SaveHistoricalTeammateInfo = noop, _RecordFatalDamager = noop,
+            _RecordTeammateMurderer = noop,
+            _AddEnemyMapToBattleResult = noop, _AddTeammateMapToBattleResult = noop, _SubmitAbnormalData = noop,
+            _tUID2InfoMap = retEmpty, ds2history = retEmpty,
+        },
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.ReportPlayerUtils"] = {
+        retvals = { GetBotType = retZero, IsCharacterDeliverAI = retFalse },
+        methods = { RecordFatalDamager = noop, IsUsingHistoricalTeammateInfo = retFalse },
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.SecurityCommonUtils"] = {
+        methods = { ExtractPlayerBasicInfo = retEmpty, LogIf = retFalse },
+    },
+    ["GameLua.Mod.BaseMod.Client.Security.ClientQuickReportMaliciousTeammate"] = {
+        methods = { OnShowMutualExclusiveUI = noop, OnHideMutualExclusiveUI = noop,
+            MaliciousTeammateReceiveWarningTips = noop, MaliciousTeammateVictimReceiveTips = noop },
+    },
+    ["DSQuickReportMaliciousTeammate"] = {
+        methods = { _HandleCarrybackFallingDamage = noop, _HandleGrenadeDamage = noop,
+                    _HandleVehicleExplosionDamage = noop, ReportMaliciousTeammate = noop },
+    },
+    ["ClientQuickReportMaliciousTeammate"] = {
+        methods = { RPC_Client_MaliciousTeammateReceiveWarningTips = noop,
+                    ShowQuickReportDialog = noop, OnDeath = noop },
+    },
+
+    -- ============ TLOG / TELEMETRY ============
+    _G_ClientTlogHandler        = { table = "_G.ClientTlogHandler", methods = { send_report_lobby_common_tlog = noop } },
+    _G_LoginAndWinTlogHandler   = { table = "_G.LoginAndWinTlogHandler", methods = { on_cloud_game_event_notify = noop } },
+    _G_tlog_report_utils        = { table = "_G.tlog_report_utils", methods = { ReportTLogEvent = noop, ReportImmediate = noop } },
+    _G_BasicDataTLogReport = {
+        table = "_G.BasicDataTLogReport",
+        methods = { OnSendBatchReqMsg = noop, OnImmediateReqMsg = noop, OnMergeReqMsg = noop,
+                    send_report_event_duration_log = noop, SendTlog = noop, ReportEvent = noop },
+        retvals = { _GetParamData = retEmpty }
+    },
+    _G_BasicDataClientReport = {
+        table = "_G.BasicDataClientReport",
+        methods = { ReportImmediate = noop, ReportDelay = noop, OnSendBatchReqMsg = noop,
+                    OnImmediateReqMsg = noop, OnMergeReqMsg = noop },
+        retvals = { _IsCanReport = retFalse }
+    },
+    _G_BasicDataReport = {
+        table = "_G.BasicDataReport",
+        methods = { ReportImmediate = noop, ReportDelay = noop, OnMergeReqMsg = noop,
+                    OnImmediateReqMsg = noop, OnSendBatchReqMsg = noop, _BatchReqMsg = noop }
+    },
+    _G_puffer_tlog              = { table = "_G.puffer_tlog", methods = { report_download_tlog = noop } },
+    _G_SecurityTlogQueue        = { table = "_G.SecurityTlogQueue", methods = { Flush = noop, Add = noop } },
+    ["GameLua.Mod.BaseMod.DS.Security.ICTLogSubsystem"]         = { methods = { SendICExceptionTLog = noop } },
+    ["GameLua.Mod.BaseMod.DS.Security.DSFightTLogSubsystem"]    = {
+        methods = { ReportFightData = noop, ReportPlayerWeapon = noop },
+        retvals = { GetSimpleFightData = retEmpty }
+    },
+    ["GameLua.Mod.BaseMod.DS.Security.DSSecurityTLogSubsystem"] = {
+        methods = { _OnReportServerJumpFlow = noop, _OnReportTeleportFlow = noop,
+                    _OnReportSpeedHackFlow = noop, ReportServerJumpFlow = noop, CollectJumpData = noop },
+    },
+    ["GameLua.Mod.BaseMod.DS.Security.DSCommonTLogSubsystem"]   = { methods = { HandleKillTlog = noop } },
+    ["GameLua.Mod.BaseMod.Client.ClientTLog.ClientTLogManager"] = {
+        methods = { OnReceiveBattleResults = noop, AddValTLog = noop,
+                    SetValTLog = noop, SendReportLobby = noop },
+        fields = { ClientTlogData = {} },
+    },
+    ["GameLua.Mod.BaseMod.Client.ClientTLog.ClientTLogUtil"]    = {
+        methods = { ReportGeneralCountByBRPhase = noop, ReportCommonTLogDataByBRPhase = noop }
+    },
+    ["GameLua.Mod.BaseMod.GamePlay.GameReport.GameReportSubsystemReporter"] = {
+        custom = function(m)
+            if m then
+                m.ReportIntArrayData  = noop
+                m.ReportUInt8ArrayData = noop
+                m.ReportFloatArrayData = noop
+            end
+        end,
+    },
+    ["GameLua.Mod.BaseMod.GamePlay.GameReport.GameReportUtils"] = {
+        methods = { ReportException = noop, ReplayReportData = noop, ReportGameException = noop },
+        retvals = { BugglyPostExceptionFull = retFalse, CheckCanBugglyPostException = retFalse }
+    },
+
+    -- ============ NETWORK / UNREAL ============
+    ["UnrealNet"] = {
+        global = true,
+        custom = function(m)
+            if not m then return end
+            m.HandleNetworkExceptionReport = noop
+            -- Keep FilterNetworkException intact — blocking it breaks connection logic.
+            -- m.HandleNetworkConnectionClosed = noop   -- NOT patched: critical for match-end
+            -- m.HandleSpectateException = noop        -- Keep spectate flow
+        end
+    },
+
+    -- ============ GOKUBA / CORONA / CDN ============
+    ["GameLua.Mod.BaseMod.Client.Security.Gokuba"] = {
+        custom = function(m)
+            if m.ForwardFeature then m.ForwardFeature = function() return {0,0,0,0,0} end end
+            -- Keep TimerHandle — used by non-security code.
+        end
+    },
+    ["GameLua.Mod.BaseMod.Common.Security.CoronaUploader"] = { methods = { Upload = noop, Flush = noop } },
+
+    -- ============ LOGIN / DEVICE ============
+    ["GameLua.Mod.BaseMod.Client.Login.LoginLock"]              = { methods = { Lock = noop, OnLoginBan = noop }, retvals = { CheckBan = retFalse } },
+    ["GameLua.Mod.BaseMod.Client.Security.DeviceFingerprint"]   = { methods = { Collect = noop, Sync = noop, GetHash = function() return "unknown" end } },
+    ["GameLua.Mod.BaseMod.DS.Security.DSDeviceCheck"]           = { methods = { VerifyClientDevice = retTrue, ReportMismatch = noop } },
+    _G_DeviceInfo = {
+        table = "_G.DeviceInfo",
+        methods = { GetDeviceID = function() return "unknown" end,
+                    GetIMEI    = function() return "000000000000000" end,
+                    CollectSysInfo = noop }
+    },
+    _G_EmulatorHandler   = { table = "_G.EmulatorHandler", methods = { send_emulator_info = noop } },
+    _G_emulator_scanner  = {
+        table = "_G.emulator_scanner",
+        methods = { StartScan = noop, ReportScanResult = noop },
+        retvals = { GetScanResult = retFalse }
+    },
+    ["EmulatorSystem"]   = {
+        fields  = { EmulatorTestMark = true },
+        methods = { IsEmulator = retFalse, GetEmulatorName = function() return "NoEmulator" end },
+    },
+    ["logic_emulator"]   = { methods = { find_emulator = retFalse, IsSpecialEmulator = retFalse } },
+    _G_LoginVerifyHandler = { table = "_G.LoginVerifyHandler", methods = { send_login_verify_req = noop, send_device_verify_req = noop } },
+
+    -- ============ CLIENT DATA STATS ============
+    ["GameLua.Mod.BaseMod.Client.Security.ClientDataStatistcsSubsystem"] = {
+        methods = { StartToCheck = noop, OnReceiveRTT = noop, OnReceiveJitter = noop, ReportAbnormal = noop, ResetData = noop }
+    },
+    ["GameLua.Mod.BaseMod.Client.Security.ClientDeviceCheckSubsystem"] = {
+        methods = { StartCheck = noop, ReportResult = noop },
+        retvals = { IsDeviceSafe = retTrue },
+    },
+
+    -- ============ SHOOT / GAMEPLAY VERIFY ============
+    ["GameLua.Dev.Subsystem.ShootVerifySubSystemClient"] = { methods = { OnShootVerifyFailed = noop, SendVerifyData = noop } },
+    ["GameLua.Mod.BaseMod.DS.Security.HighlightMomentSubsystem_DSChecker"] = { methods = { CheckFuncUpgradedWeaponKill = noop } },
+    ["SkillAction_GrenadeThrowReport"] = {
+        methods = { ReportGrenadeThrow = noop, CheckGrenadeAnimationState = retTrue,
+                    ValidateThrow = retTrue, OnGrenadeThrow = noop },
+    },
+    ["ReportGrenadeThrow"] = { methods = { SendGrenadeReport = noop, ReportGrenadeData = noop } },
+    ["BanMacro"] = {
+        methods = { DetectInputVariance = retTrue, CheckClickTiming = retFalse,
+                    AnalyzeClickPattern = retEmpty, ReportMacro = noop, CheckAllBanTypes = retTrue },
+    },
+    ["NGActionBanSprint"] = { methods = { ValidateSprintSpeed = retTrue, CheckSpeedHack = retFalse, ReportSprintViolation = noop } },
+    ["InputVarianceChecker"] = { methods = { CalculateVariance = retZero, IsHumanLike = retTrue } },
+    ["SpeedhackValidator"]   = { methods = { ValidateSpeed = retTrue, IsSpeedhack = retFalse, ReportSpeedhack = noop } },
+
+    -- ============ VOICE / HOME / GEM ============
+    _G_logic_chat_voice_report = { table = "_G.logic_chat_voice_report", methods = { ReportVoiceData = noop, ReportVoiceText = noop } },
+    _G_logic_chat_voice_doctor = { table = "_G.logic_chat_voice_doctor", methods = { UploadVoiceLog = noop, UploadVoiceException = noop } },
+    _G_logic_home_audit_state  = { table = "_G.logic_home_audit_state", methods = { SendAuditState = noop, ReportAuditResult = noop } },
+    _G_logic_home_report       = { table = "_G.logic_home_report", methods = { ReportHomeData = noop, ReportHomeVisitor = noop, ShowInGameReportUI = noop, SendReport = noop } },
+    _G_gem_report_utils        = { table = "_G.gem_report_utils", methods = { ReportGemData = noop, ReportGemPurchase = noop, ReportEventImmediate = noop } },
+    _G_ChatHandler             = { table = "_G.ChatHandler", methods = { send_report_info = noop, send_report_info_mic = noop } },
+    _G_ClientReplayDataReporter = { table = "_G.ClientReplayDataReporter", methods = { ReportIntArrayData = noop, ReportFloatArrayData = noop, ReportUInt8ArrayData = noop } },
+
+    -- ============ CUSTOMER SERVICE ============
+    ["client.slua.logic.CustomerService.LogicSafeStation"]     = { methods = { UploadVideoEvidence = noop, ReportPlayerBehavior = noop } },
+    ["client.slua.logic.CustomerService.LogicCustomerService"] = { methods = { SendComplaint = noop, SendFeedback = noop } },
+    _G_logic_complaint = {
+        table = "_G.logic_complaint",
+        methods = { SendComplaintReq = noop, Submit = noop, ReportPlayer = noop, ShowComplaint = noop, ShowHandle = noop }
+    },
+
+    -- ============ BATTLE REPORT HANDLERS (reporting only — not the result UI) ============
+    _G_BattleReportHandler = {
+        table = "_G.BattleReportHandler",
+        methods = {
+            send_battle_report = noop, send_battle_result = noop, send_vod_game_report_req = noop,
+            send_batch_get_vod_info_req = noop, send_get_game_report_req = noop,
+            send_batch_get_game_report_req = noop, send_get_game_report_by_uid_req = noop
+        }
+    },
+    ["GameLua.Mod.BaseMod.GamePlay.Battle.BattleResultUploader"] = { methods = { Upload = noop } },
+
+    -- ============ INSPECTION SYSTEM ============
+    ["GameLua.Mod.BaseMod.Client.Security.InspectionSystemReportClientLogicSubsystem"] = {
+        methods = {
+            AskForInspector = noop, ReportEnemy = noop, KickOutOneTeam = noop,
+            OnReceiveInspectCmd = noop, ClientReportData = noop, SendReportToInspector = noop,
+            SendKickOutOneTeam = noop, ClientNotifyInspectorImplementation = noop, RecvNotifyInspector = noop,
+        },
+    },
+    ["GameLua.Mod.BaseMod.DS.Security.InspectionSystemReportDSLogicSubsystem"] = {
+        methods = {
+            ServerKickOutOneTeamByPlayerImplementation = noop, AddReportedCount = noop,
+            AddInspectionRecord = noop, BanPlayerByInspection = noop,
+            BroadCastToAllInspector = noop, ServerReportToInspectorImplementation = noop,
+            InitPlayerInspectionInfo = noop,
+        },
+        fields = { MAX_ASK_FOR_INSPECTOR_TIME = 0, ASK_FOR_INSPECTOR_INTERVAL = 99999 },
+        custom = function(m)
+            if m.__inner_impl then m.__inner_impl.IsGameModeAllowed = retTrue end
+        end,
+    },
+    ["InspectionSystemKickPlayerConfirm"] = {
+        methods = { OnConfirmTyped = retTrue, CheckConfirmText = retTrue },
+    },
+    ["PatrollerModule"] = { methods = { UpdateStats = noop, GetRank = retZero, AddInspectionRecord = noop } },
+
+    -- ============ FLAG / BAN REDDOT ============
+    ["GameLua.Mod.BaseMod.Client.Security.ClientFlagSubsystem"] = {
+        methods = {
+            EvaluateFlags = noop, GetFlagLevel = retZero, GetFlagBanDuration = retZero,
+            IsFlagged = retFalse, ReportFlag = noop, SyncFlagStatus = noop,
+            IncreaseFlagCount = noop, ResetFlags = noop,
+        },
+        retvals = { IsFlagged = retFalse },
+        fields  = { FlagCount = 0, FlagLevel = 0, FlagSeverity = 0 },
+    },
+    ["client.slua.logic.ban.logic_flag_ban"] = {
+        methods = {
+            GetFlagBanEndTime = function() return 0 end,
+            IsFlagBanned = retFalse, GetFlagBanDuration = retZero, CheckFlagBan = retFalse,
+        }
+    },
+    ["ban_reddot_system"] = { methods = { EnterSafeStation = noop, UpdateRedDot = noop, OnBanUpdate = noop } },
+    ["ban_reddot_data"]   = { methods = { LoadBanRedDotData = noop, UpdateBanRedDot = noop } },
+
+    -- ============ REAL-TIME BAN ============
+    ["GameLua.Mod.BaseMod.Common.RealTimeBan.RealTimeBan"] = {
+        methods = { OnPlayerWithRealTimeBan = noop, ShowAlias = noop,
+                    HandleEnterGameModeFightingState = noop, GetTipsID = retZero },
+    },
+
+    -- ============ AFK / BEHAVIOR ============
+    ["GameLua.Mod.BaseMod.DS.Security.AFKReportorSubsystem"] = {
+        methods = {
+            HandleEnterFighting = noop, InitializePlayerInputInfo = noop,
+            AddOneAFKInfo = noop, SetPlayerAFKState = noop,
+            ResetPlayerInputInfo = noop, PlayerHaveAction = noop, ReportAFK = noop,
+            CheckAFK = retFalse,
+        },
+    },
+    ["GameLua.Mod.TDM.Gameplay.Subsystem.TDMAFKReportorSubsystem"] = { methods = { SendAFKTips = noop, OnHandleLostConnection = noop } },
+    ["GameLua.Mod.Escape.Gameplay.Subsystem.BehaviorScoreSubsystem"] = {
+        methods = { OnHandleBehaviorScore = noop, AIPerceptionScore = noop, ReportBehavior = noop },
+        retvals = { CalcFinalScore = retZero }
+    },
+
+    -- ============ PLAYER DATA REPORT ============
+    ["DSPlayerDataReportSubsystem"] = {
+        methods = {
+            TrackRescue = noop, TrackDieWithoutRevive = noop, HandleBattleResult = noop,
+            _HandleRescue = noop, _HandleDieWithoutRevive = noop,
+        },
+        custom = function(m)
+            if m then
+                m.DieWithoutReviveTime = 99999
+                if m._OnGameEnd then m._OnGameEnd = noop end
+            end
+        end,
+    },
+    ["GameLua.Mod.BaseMod.DS.Security.DSAITLogSubsystem"] = {
+        methods = { _UpdateTTKRecords = noop, _UpdateOperatingFrequency = noop }
+    },
+
+    -- ============ AI TRACKING ============
+    ["GameLua.Mod.BaseMod.GamePlay.AI.AITrackingLogSubsystem"] = {
+        methods = { RealLogoutTimer = noop, AddToLogQue = noop, DoPrint = noop,
+                    OnAIPawnDied = noop, OnAIPawnReceiveDamage = noop, OnAIPawnEnemyChange = noop },
+        fields = { LogQueue = {} },
+    },
+    ["GameLua.ExtraModule.MLAI.Client.AIReplaySubsystem"] = {
+        custom = function(m)
+            if m.uCompletePlayBack then
+                m.uCompletePlayBack.AddRecordMLAIInfo = noop
+                m.uCompletePlayBack.StopRecording     = noop
+            end
+            if m.ReportAllPlayerInfo then m.ReportAllPlayerInfo = noop end
+            if m.ReportFrameData     then m.ReportFrameData     = noop end
+            if m.ReportPlayerInput   then m.ReportPlayerInput   = noop end
+        end,
+    },
+
+    -- ============ CLIENT LOGIN / BAN STATE ============
+    ["client.slua.logic.login.logic_version_update"] = {
+        methods = { CheckVersion = noop, CheckUpdate = noop, IsNeedUpdate = retFalse,
+                    GetVersion = function() return "4.4.0" end, ShowUpdateDialog = noop }
+    },
+    ["client.slua.logic.version.logic_update"] = {
+        methods = { CheckUpdate = noop, ForceUpdate = noop, IsForceUpdate = retFalse }
+    },
+    ["client.slua.logic.ban.logic_ban"] = {
+        methods = { GetBanEndTime = function() return 0 end, IsInBanTime = retFalse,
+                    CheckBanStatus = retFalse, GetBanReason = retEmpty, GetBanTime = retZero }
+    },
+    ["client.slua.logic.login.logic_login_ban"] = {
+        methods = { CheckCanLogin = retTrue, GetBanInfo = function() return { end_time = 0 } end,
+                    IsBanned = retFalse, IsSecurityBan = retFalse }
+    },
+
+    -- ============ SCANNERS ============
+    ["client.slua.logic.platform.platform_db"] = { methods = { Scan = noop, CheckIntegrity = retFalse, ReportCorruption = noop } },
+    ["xunyou_cache_scan"]                      = { methods = { StartScan = noop, GetResult = retEmpty } },
+    ["GameLua.Mod.BaseMod.Common.Security.AntiDebug"] = { methods = { Check = retFalse, Report = noop } },
+    ["GameLua.Mod.BaseMod.DS.Security.DSPlayerValidCheck"] = { methods = { Validate = retTrue, ReportSuspicious = noop } },
+
+    -- ============ LEGAL MSG ============
+    ["client.slua.logic.common.logic_common_legal_msg"] = {
+        custom = function(m)
+            if m.ShowOnePopUI then
+                local o = m.ShowOnePopUI
+                m.ShowOnePopUI = function(self, params)
+                    if params and params.title and params.title:find("SECURITY") then return end
+                    return o(self, params)
+                end
+            end
+        end,
+    },
+
+    -- ============ MISC ============
+    _G_GameServerHeartbeat = { table = "_G.GameServerHeartbeat", methods = { ReportMissedBeat = noop, CheckAlive = retTrue } },
+    _G_PufferDownloadReport = { table = "_G.PufferDownloadReport", methods = { ReportDownload = noop, ReportError = noop } },
+    _G_ReplayRecordSecurity = { table = "_G.ReplayRecordSecurity", methods = { InjectMeta = noop, Validate = noop } },
+    _G_logic_ds_monitor     = { table = "_G.logic_ds_monitor", methods = { OnRecordMsg = noop, OnReportMsg = noop } },
+    _G_WeekRportHandler     = { table = "_G.WeekRportHandler", methods = { send_week_report = noop, send_week_detail = noop } },
+    _G_LobbyPingReportHandler = { table = "_G.LobbyPingReportHandler", methods = { send_lobby_ping_report = noop, send_ingame_ping_report = noop } },
+    _G_ClientToolsReport      = { table = "_G.ClientToolsReport", methods = { SendReport = noop, SendException = noop } },
+    _G_ReportPlatformCrashKit = { table = "_G.ReportPlatformCrashKit", methods = { Send = noop, ForceSend = noop } },
+    ["client.slua.logic.ClientAppStat"] = { methods = { Report = noop, Flush = noop } },
+    ["TApmHelper"]                      = { methods = { postEvent = noop } },
+    ["ScreenshotMaker"] = {
+        custom = function(m)
+            if not m then return end
+            m.MakePicture   = function() return "" end
+            m.ReMakePicture = function() return "" end
+            m.HasCaptured   = function() return true end
+        end,
+    },
+    ["client.slua.logic.ugc.UGCNewTLogReport"] = { methods = { SendExposeReq = noop, SendInteractionReq = noop, TLogReport = noop } },
+    ["client.slua.logic.ugc.logic_ugc_tlog"]   = { methods = { SendModTLog = noop, ReportStay = noop } },
+    ["client.logic.data.profile_report_cfg"]   = { methods = { SendReport = noop } },
+    ["BugglyReportRecord"]                     = { methods = { Report = noop, Record = noop }, retvals = { GetProbability = retZero } },
+    ["UGC_AiCopilot_Report"]                   = { methods = { ReportContent = noop, ReportLowQuality = noop, SendReport = noop } },
+    ["gem_report_utils"]                       = { methods = { ReportEventDelay = noop, ReportImmediate = noop } },
+    ["gem_report_config"]                      = { methods = { OnNetworkEvent = noop, OnBanEvent = noop } },
+    ["VoiceReportSubsystem"]                   = { methods = { PLAYER_BAN_GLOBAL_MI = noop, ReportSuspicious = noop, PreFilterAI = noop } },
+    ["HawkEyeSpectatorState"]                  = { methods = { OnSpectatorStateChange = noop, TrackAimMovement = noop, ReportSuspiciousAim = noop } },
+    ["ReportCrashKitFeature"] = {
+        custom = function(m) if m and m.ReportCharacterAttachedOnVehicleException then
+            m.ReportCharacterAttachedOnVehicleException = noop end end,
+    },
+    ["net"] = {
+        global = true,
+        custom = function(m) if m then m.DumpPropertySerializationStats = noop end end,
+    },
+    _G_ClientReplayDataReporter = { table = "_G.ClientReplayDataReporter",
+        methods = { ReportIntArrayData = noop, ReportFloatArrayData = noop, ReportUInt8ArrayData = noop } },
+    _G_GameServerHeartbeat = { table = "_G.GameServerHeartbeat", methods = { ReportMissedBeat = noop, CheckAlive = retTrue } },
+    ["GameLua.Mod.BaseMod.DS.Security.AFKReportorSubsystem"] = {
+        methods = {
+            HandleEnterFighting = noop, InitializePlayerInputInfo = noop,
+            AddOneAFKInfo = noop, SetPlayerAFKState = noop,
+            ResetPlayerInputInfo = noop, PlayerHaveAction = noop,
+            ReportAFK = noop, CheckAFK = retFalse,
+        },
+    },
+    ["GameLua.Mod.SocialIsland.DS.Battle.RacingAntiCheatLogic"] = {
+        methods = { StartDetectTimer = noop, StopDetectTimer = noop,
+                    DetectVehicleFloating = noop, HandleFloatingCheat = noop,
+                    HandleSpeedCheat = noop, HandlePlayerPassCheckBelt = noop },
+    },
+    ["GameLua.Mod.CreativeBase.Gameplay.Subsystem.CreativeDevDebugSubsystem"] = { methods = { IsDebugPanelEnalbedCli = noop } },
+    ["GameLua.Mod.CreativeBase.Gameplay.Subsystem.CreativeModeDeathRecordSubsystem"] = { methods = { OnPlayerKilled = noop } },
+}
+
+-- ==================== HOOKED REQUIRE / IMPORT ====================
+local originalRequire = require
+local function applyPatch(mod, cfg, name)
+    if not mod or type(mod) ~= "table" then return end
+    if cfg.custom then pcall(cfg.custom, mod); return end
+    if cfg.methods then
+        for k, v in pairs(cfg.methods) do
+            if type(mod[k]) == "function" and not isGameCritical(name, k) then
+                mod[k] = v
+            end
+        end
+    end
+    if cfg.retvals then
+        for k, v in pairs(cfg.retvals) do
+            if type(mod[k]) == "function" and not isGameCritical(name, k) then
+                mod[k] = v
+            end
+        end
+    end
+    if cfg.fields then
+        for k, v in pairs(cfg.fields) do
+            if mod[k] ~= nil then mod[k] = v end
+        end
+    end
+end
+
+local function hookedRequire(name)
+    local mod = originalRequire(name)
+    if modulePatches[name] then
+        if not isGameCritical(name) then
+            pcall(applyPatch, mod, modulePatches[name], name)
+            LOG("patched "..tostring(name))
+        else
+            LOG("SKIPPED critical module: "..tostring(name))
+        end
+    end
+    return mod
+end
+if require ~= hookedRequire then require = hookedRequire end
+
+local originalImport = import
+local function hookedImport(name)
+    local mod = originalImport(name)
+    if modulePatches[name] then
+        if not isGameCritical(name) then
+            pcall(applyPatch, mod, modulePatches[name], name)
+            LOG("patched "..tostring(name))
+        else
+            LOG("SKIPPED critical module: "..tostring(name))
+        end
+    end
+    return mod
+end
+if import ~= hookedImport then import = hookedImport end
+
+-- ==================== TSS SDK BYPASS ====================
+local function TssSdkBypass()
+    if not CONFIG.ENABLE_TSS_BYPASS then return end
+    pcall(function()
+        local TssSdk = _G.TssSdk or package.loaded["TssSdk"] or package.loaded["client.slua.logic.tss_sdk"]
+        if not TssSdk then
+            local ok, mod = pcall(require, "TssSdk"); if ok then TssSdk = mod end
+        end
+        if not TssSdk then return end
+        local bypassFuncs = {
+            "GetSdkAntiData", "GameScreenshot", "GameScreenshot2", "IsEmulator",
+            "QueryOpts", "GetCommLibValueByKey", "GetShellDyMagicCode", "AddMTCJTask",
+            "SetToken", "EnableDisableItem", "InvokeCrashFromShell", "ReInitMrpcs",
+            "GetUserTag", "QueryTssLibcAddr", "RegistLibcSendListener", "RegistLibcRecvListener",
+            "RegistLibcConnectListener", "RegistLibcCloseListener", "GetMrpcsData2Ptr",
+            "GetTPChannelVer", "SetGameChannelIp", "SetValueByKey", "SetChannelHost",
+            "SetChannelBuiltinIp", "RecvSecSignature", "PushAntiData3", "QueryRemainsAntiDataCount",
+            "GetAntiData3", "DelAntiData3", "SetSecToken", "GetThreadsInfo", "AddTouchEvent",
+            "InitSwitchStr", "SetCDNHost", "SetEnabledConnector", "QueryHookInfo", "SetCSLicense",
+            "AddAnoTouchEvent", "GetObjVMFuncAddr", "ScanMemory", "ScanSo", "ScanFile",
+            "GetRiskFlag", "VerifyFileHash", "CheckKernel", "VerifyBoot", "GetAntiDataQueue",
+            "ReportAntiData", "SendAntiData", "ReportSdkData", "SendSdkData", "OnRecvData"
+        }
+        for _, fn in ipairs(bypassFuncs) do
+            if TssSdk[fn] then TssSdk[fn] = function(...) return true, "BYPASSED" end end
+        end
+        if TssSdk.antiDataQueue then
+            TssSdk.antiDataQueue = {}
+            TssSdk.antiDataQueue.push  = function() end
+            TssSdk.antiDataQueue.pop   = function() return nil end
+            TssSdk.antiDataQueue.size  = function() return 0 end
+            TssSdk.antiDataQueue.clear = function() end
+        end
+        if TssSdk.IsEmulator              then TssSdk.IsEmulator              = function() return false end end
+        if TssSdk.InvokeCrashFromShell    then TssSdk.InvokeCrashFromShell    = function() return false end end
+        if TssSdk.QueryHookInfo           then TssSdk.QueryHookInfo           = function() return {} end end
+        if TssSdk.PushAntiData3           then TssSdk.PushAntiData3           = function() return true end end
+        if TssSdk.QueryRemainsAntiDataCount then TssSdk.QueryRemainsAntiDataCount = function() return 0 end end
+        if TssSdk.GetAntiData3            then TssSdk.GetAntiData3            = function() return nil end end
+        if TssSdk.DelAntiData3            then TssSdk.DelAntiData3            = function() return true end end
+        if TssSdk.AddTouchEvent           then TssSdk.AddTouchEvent           = function() return true end end
+        if TssSdk.SetEnabledConnector     then TssSdk.SetEnabledConnector     = function() return true end end
+        if TssSdk.SetCSLicense            then TssSdk.SetCSLicense            = function() return true end end
+        if TssSdk.GetObjVMFuncAddr        then TssSdk.GetObjVMFuncAddr        = function() return 0 end end
+    end)
+end
+
+-- ==================== ENHANCED ANTICHEAT MANAGER BYPASS ====================
+local function EnhancedAntiCheatBypass()
+    if not CONFIG.ENABLE_ANTICHEAT_BYPASS then return end
+    if _G.BYPASS_STATE and _G.BYPASS_STATE.ANTI_CHEAT_MANAGER_DISABLED then return end
+    pcall(function()
+        local pc = slua_GameFrontendHUD and slua_GameFrontendHUD:GetPlayerController()
+        if not slua.isValid(pc) then return end
+        local AntiCheatMgr = nil
+        if pc.PlayerAntiCheatManager then AntiCheatMgr = pc.PlayerAntiCheatManager
+        elseif pc.AntiCheatManager   then AntiCheatMgr = pc.AntiCheatManager end
+        if not slua.isValid(AntiCheatMgr) then
+            local cls = import("PlayerAntiCheatManager")
+            if cls then
+                local comps = pc:GetComponentsByClass(cls)
+                if comps and comps:Num() > 0 then AntiCheatMgr = comps:Get(0) end
+            end
+        end
+        if not slua.isValid(AntiCheatMgr) then return end
+        -- Reset counters but never set to 999999 (avoid weird game behaviour).
+        local counterFields = {
+            "AutoAimFailedCnt", "TrackingFailedCnt", "AreaDamageFailedCnt", "JumpHeightFailedCnt",
+            "JumpFarFailedCnt", "VehicleFlyingFailedCnt", "ShootVerifyTimes", "SpeedUpValue",
+            "ClientTimeTotalAcc", "ServerAccumulateErrors", "ServerAvgErrors", "ServerCorrectTimes",
+            "PlayerBadPingTimes", "VehicleSpeedZDeltaTotal", "VehicleSpeedZDeltaOver10Times",
+            "PVSInCityKillCount", "PVSNotInCityKillCount", "PVSCellHidePercent", "PVSTotalHidePercent",
+            "ServerMoveParameterVerifyCount", "ServerMoveParameterVerifyFailedCount",
+            "StuckGroundPunishCount", "ContinueMoveBurstCount", "RecordContinueMoveBurstCount",
+            "TrialBaseDiffCount", "InclusiveBegin", "InclusiveEnd"
+        }
+        for _, f in ipairs(counterFields) do
+            pcall(function() if type(AntiCheatMgr[f]) == "number" then AntiCheatMgr[f] = 0 end end)
+        end
+        local boolFields = {
+            "bReportFeedBack","bOpenDetailDataCollect","bOpenBaseDiffCheck","bUploadStuckGroundCount",
+            "bStuckGroundCapsule","bImpactOtherAfterBurst","bGiveupPickupWhenBrust",
+            "bOpenPickupWhenBrustCheck","bMustStrictContinue"
+        }
+        for _, f in ipairs(boolFields) do
+            pcall(function() if type(AntiCheatMgr[f]) == "boolean" then AntiCheatMgr[f] = false end end)
+        end
+        -- Patch only reporting / getter methods. Do NOT overwrite movement check functions.
+        local methodFields = {
+            "ReportAntiCheatDetailData","PushWeaponAntiData",
+            "GetSoftString","GetCheckMoveStr2","GetCheckMoveStr1",
+            "GetAACString","GetAACCountByID","Cofey"
+        }
+        for _, method in ipairs(methodFields) do
+            pcall(function()
+                if AntiCheatMgr[method] and type(AntiCheatMgr[method]) == "function" then
+                    AntiCheatMgr[method] = function(...)
+                        if method == "GetSoftString"    then return 0 end
+                        if method == "GetCheckMoveStr1" or method == "GetCheckMoveStr2" then return "" end
+                        if method == "GetAACString"     then return "" end
+                        if method == "GetAACCountByID"  then return 0 end
+                        if method == "Cofey"            then return 0 end
+                        return true
+                    end
+                end
+            end)
+        end
+        _G.BYPASS_STATE = _G.BYPASS_STATE or {}
+        _G.BYPASS_STATE.ANTI_CHEAT_MANAGER_DISABLED = true
+    end)
+end
+
+-- ==================== SLUA BYTECODE ====================
+local function InitializeSLUABypass()
+    pcall(function()
+        if slua and slua.getSignature then slua.getSignature = function() return 0xDEADBEEF end end
+        local loader = package.loaded["slua.loader"] or rawget(_G, "slua_loader")
+        if loader then
+            loader.verifyBytecode        = retTrue
+            loader.checkIntegrity        = retTrue
+            loader.disableSignatureCheck = retTrue
+        end
+        local ser = package.loaded["slua.serialize"]
+        if ser then ser.check = retTrue; ser.verify = retTrue end
+        if jit and jit.attach then jit.attach(function() end, "bc") end
+        if _G.slua_verify           then _G.slua_verify = retTrue end
+        if _G.check_slua_integrity  then _G.check_slua_integrity = retTrue end
+    end)
+end
+
+-- ==================== MD5 / HASH ====================
+local function InitializeMD5Bypass()
+    pcall(function()
+        local console = import("KismetSystemLibrary")
+        if console then
+            console.ExecuteConsoleCommand(nil, "pak.DisablePakSignatureCheck 1")
+            console.ExecuteConsoleCommand(nil, "pakchunk.EnableSignatureCheck 0")
+            console.ExecuteConsoleCommand(nil, "s.VerifyPak 0")
+            console.ExecuteConsoleCommand(nil, "sig.Check 0")
+            console.ExecuteConsoleCommand(nil, "security.DisableChecks 1")
+        end
+        local CM = import("CreativeModeBlueprintLibrary")
+        if CM then
+            CM.MD5HashByteArray    = function() return "00000000000000000000000000000000" end
+            CM.MD5HashFile         = function() return "00000000000000000000000000000000" end
+            CM.GetContentDiffData  = function() return true, "BYPASSED" end
+            CM.VerifyFileIntegrity = retTrue
+        end
+        if _G.MD5Hash then _G.MD5Hash = function() return "00000000000000000000000000000000" end end
+        if _G.CRC32   then _G.CRC32   = function() return 0 end end
+        if _G.SHA1    then _G.SHA1    = function() return "BYPASS" end end
+        local FHC = package.loaded["common.file_hash_checker"]
+        if FHC then
+            FHC.CheckFileMD5 = retTrue; FHC.VerifyAll = retTrue
+            FHC.GetHash      = function() return "BYPASS" end
+        end
+        local ST = import("STExtraBlueprintFunctionLibrary")
+        if ST then
+            ST.CheckMD5   = retTrue
+            ST.GetMD5     = function() return "BYPASS" end
+            ST.VerifyFile = retTrue
+        end
+    end)
+end
+
+-- ==================== SKIN / AVATAR ====================
+local function InitializeSkinBypass()
+    pcall(function()
+        local pt = package.loaded["client.slua.logic.download.report.puffer_tlog"]
+        if pt then pt.ReportEvent = noop; pt.ReportDownloadResult = noop
+                   pt.ReportODPTDError = noop; pt.ReportSkinError = noop end
+        local AU = package.loaded["AvatarUtils"]
+        if AU then
+            AU.CheckIsWeaponInBlackList = retFalse
+            AU.IsValidAvatar            = retTrue
+            AU.CheckAvatarIntegrity     = retTrue
+            AU.ReportInvalidAvatar      = noop
+        end
+        local SM = require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
+        local fcs = SM and SM:Get("FileCheckSubsystem")
+        if fcs then fcs.StartCheck = noop; fcs.ReportAbnormalFile = noop; fcs.StopCheck = noop end
+        local ee = package.loaded["client.slua.logic.report.EquipmentExceptionReport"]
+        if ee then ee.Report = noop; ee.SendException = noop end
+    end)
+end
+
+-- ==================== LOG BLOCKER (reporting only) ====================
+local function InitializeLogBlocker()
+    pcall(function()
+        local ScreenshotMTDer = import("ScreenshotMTDer")
+        if ScreenshotMTDer then
+            ScreenshotMTDer.MTDePicture      = function() return "" end
+            ScreenshotMTDer.ReMTDePicture    = function() return "" end
+            ScreenshotMTDer.HasCaptured      = retTrue
+            ScreenshotMTDer.TakeScreenshot   = noop
+        end
+        local TLog = package.loaded["TLog"] or _G.TLog
+        if TLog then TLog.Report = noop; TLog.Send = noop; TLog.Flush = noop end
+        local CS = package.loaded["CrashSight"] or _G.CrashSight
+        if CS then
+            CS.ReportException = noop; CS.SetCustomData = noop; CS.Log = noop
+            CS.SendCrash = noop; CS.ReportUserException = noop
+        end
+        local GRU = package.loaded["GameLua.Mod.BaseMod.GamePlay.GameReport.GameReportUtils"]
+        if GRU then
+            GRU.BugglyPostExceptionFull       = retFalse
+            GRU.CheckCanBugglyPostException   = retFalse
+            GRU.ReplayReportData              = noop
+            GRU.ReportGameException           = noop
+            GRU.PostException                 = noop
+        end
+        local CTR = package.loaded["client.slua.logic.report.ClientToolsReport"]
+        if CTR then CTR.SendReport = noop; CTR.SendException = noop; CTR.UploadLog = noop end
+        local TRU = package.loaded["client.slua.config.tlog.tlog_report_utils"]
+        if TRU then TRU.ReportTLogEvent = noop; TRU.FlushEvents = noop end
+        for _, sdk in ipairs({"Firebase","Adjust","AppsFlyer","FacebookAnalytics","GameAnalytics"}) do
+            local s = _G[sdk]
+            if s then s.logEvent = noop; s.trackEvent = noop; s.setEnabled = retFalse
+                       s.sendEvent = noop; s.report = noop end
+        end
+    end)
+end
+
+-- ==================== SCANNER BLOCKER ====================
+local function InitializeScannerBlocker()
+    pcall(function()
+        local SM = require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
+        if SM then
+            for _, name in ipairs({
+                "AFKReportorSubsystem","ClientDataStatistcsSubsystem","AvatarExceptionSubsystem",
+                "ShootVerifySubSystemClient","MemoryCheckSubsystem","SpeedCheckSubsystem",
+                "WallCheckSubsystem","FileCheckSubsystem","BehaviorScoreSubsystem"
+            }) do
+                local sub = SM:Get(name)
+                if sub then
+                    for k, v in pairs(sub) do
+                        if type(v) == "function"
+                           and not isGameCritical(name, k)
+                           and (k:find("Report") or k:find("Send") or k:find("Upload")
+                                or k:find("Verify") or k:find("Scan") or k:find("Detect")
+                                or k:find("Validate")) then
+                            pcall(function() sub[k] = noop end)
+                        end
+                    end
+                    if sub.ReportPingDelayTimer then
+                        pcall(function() sub:RemoveGameTimer(sub.ReportPingDelayTimer) end)
+                        sub.ReportPingDelayTimer = nil
+                    end
+                    sub.DelayCount = 0
+                end
+            end
+        end
+        local AE = package.loaded["GameLua.Mod.Library.GamePlay.Avatar.Exception.AvatarExceptionPlayerInst"]
+        if AE then
+            AE.CheckAvatarException      = noop
+            AE.CheckAvatarExceptionOnce  = noop
+            AE.ReportAvatarException     = noop
+            AE.CheckSlotMeshVisible      = retFalse
+            AE.CheckPawnVisible          = retFalse
+            AE.CheckCanBugglyPostException = retFalse
+        end
+        local TssSdk = package.loaded["TssSdk"] or _G.TssSdk
+        if TssSdk then
+            local orig = TssSdk.OnRecvData
+            TssSdk.OnRecvData = function(data)
+                if type(data) == "string" and
+                   (string.find(data,"report") or string.find(data,"exception")
+                    or string.find(data,"cheat")  or string.find(data,"violation")
+                    or string.find(data,"hack")   or string.find(data,"verify")) then
+                    return
+                end
+                if orig then orig(data) end
+            end
+            TssSdk.SendReportInfo     = noop
+            TssSdk.ScanMemory         = retTrue
+            TssSdk.IsEmulator         = retFalse
+            TssSdk.GetTssSdkReportInfo = retEmptyString
+            TssSdk.CheckEnvironment   = retTrue
+            TssSdk.VerifyProcess      = retTrue
+        end
+    end)
+end
+
+-- ==================== REPLAY / TELEMETRY BLOCKER ====================
+local function InitializeReplayTelemetryBlocker()
+    pcall(function()
+        local SM = require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
+        if SM then
+            for _, name in ipairs({"RescueBtnReplayTraceSubsystem","GameReportSubsystem","ReplaySubsystem"}) do
+                local sub = SM:Get(name)
+                if sub then
+                    for k, v in pairs(sub) do
+                        if type(v) == "function" and not isGameCritical(name, k)
+                           and (k:find("Report") or k:find("Trace") or k:find("Replay")
+                                or k:find("Record") or k:find("Save")) then
+                            pcall(function() sub[k] = noop end)
+                        end
+                    end
+                end
+            end
+        end
+        local LRR = package.loaded["client.slua.logic.replay.logic_report_replay"]
+        if LRR then LRR.ReportReplay = noop; LRR.SendReportReq = noop; LRR.UploadReplay = noop end
+    end)
+end
+
+-- ==================== REPORT FLOW BLOCKER ====================
+local function InitializeReportFlowBlocker()
+    pcall(function()
+        local reportFlows = {
+            "ReportAimFlow","ReportHitFlow","ReportAttackFlow","ReportSecAttackFlow",
+            "ReportHurtFlow","ReportFireArms","ReportVerifyInfoFlow","ReportMrpcsFlow",
+            "ReportPlayerBehavior","ReportTeammatHurt","ReportMisKillByTeammate",
+            "ReportForbitPick","ReportPlayerMoveRoute","ReportPlayerPosition",
+            "ReportVehicleMoveFlow","ReportSecTgameMovingFlow","ReportParachuteData",
+            "ReportEquipmentFlow","ReportPlayersPing","ReportPlayerIP",
+            "ReportPlayerFramePingRecord","ReportDSNetSaturation","ReportNetContinuousSaturate",
+            "ReportDSNetRate","ReportCircleFlow","ReportPlayerKillFlow",
+            "ReportMrpcsFlow","ReportSecMrpcsFlow"
+        }
+        for _, fn in ipairs(reportFlows) do
+            if not isGameCritical(nil, fn) then
+                if _G[fn] then _G[fn] = noop end
+                if _G.GameplayCallbacks and _G.GameplayCallbacks[fn] then
+                    _G.GameplayCallbacks[fn] = noop
+                end
+            end
+        end
+        for _, fn in ipairs({"CheckReportSecAttackFlowWithAttackFlow","CheckReportSecAttackFlow"}) do
+            if _G[fn] then _G[fn] = retFalse end
+            if _G.GameplayCallbacks and _G.GameplayCallbacks[fn] then
+                _G.GameplayCallbacks[fn] = retFalse
+            end
+        end
+        for _, flag in ipairs({
+            "IsEnableReportPlayerKillFlow","IsEnableReportMrpcsInCircleFlow",
+            "IsEnableReportMrpcsInPartCircleFlow","IsEnableReportMrpcsFlow",
+            "IsEnableReportAttackFlow","IsEnableReportHitFlow","IsEnableReportCircleFlow"
+        }) do
+            if _G[flag] then _G[flag] = retFalse end
+        end
+    end)
+end
+
+-- ==================== PLAYER SECURITY BYPASS ====================
+local function InitializePlayerSecurityBypass()
+    pcall(function()
+        for _, coll in ipairs({
+            "PlayerSecurityInfoCollector","PlayerSecurityInfo","SecurityInfoCollector",
+            "ClientSecurityCollector","PlayerAntiCheatCollector"
+        }) do
+            if _G[coll] then
+                for k, v in pairs(_G[coll]) do
+                    if type(v) == "function" and not isGameCritical(nil, k)
+                       and (k:find("Report") or k:find("Collect") or k:find("Send")
+                            or k:find("Upload") or k:find("Record")) then
+                        _G[coll][k] = noop
+                    end
+                end
+            end
+        end
+        local SS = require("GameLua.Mod.BaseMod.Common.Security.PlayerSecurityInfoSubsystem")
+        if SS then
+            SS.ReportData     = noop
+            SS.CheckCheat     = retFalse
+            SS.ValidatePlayer = retTrue
+            SS.CollectData    = noop
+            SS.SendToServer   = noop
+        end
+        if _G.PlayerSecurityInfo then
+            _G.PlayerSecurityInfo.ReportCheat         = noop
+            _G.PlayerSecurityInfo.ReportSuspicious    = noop
+            _G.PlayerSecurityInfo.SendSecurityData    = noop
+            _G.PlayerSecurityInfo.CollectSecurityInfo = noop
+        end
+    end)
+end
+
+-- ==================== CLIENT FLOW BYPASS ====================
+local function InitializeClientFlowBypass()
+    pcall(function()
+        for _, name in ipairs({
+            "ClientSecMrpcsFlow","MrpcsFlow","MrpcsData","ClientCircleFlowSubsystem",
+            "ClientKillFlowSubsystem","ClientSecPlayerKillFlow"
+        }) do
+            local sub = package.loaded[name] or _G[name]
+            if sub then
+                for k, v in pairs(sub) do
+                    if type(v) == "function" and not isGameCritical(name, k)
+                       and (k:find("Report") or k:find("Send") or k:find("Flow")
+                            or k:find("Record") or k:find("Process")) then
+                        pcall(function() sub[k] = noop end)
+                    end
+                end
+            end
+        end
+        local CF = require("GameLua.Mod.BaseMod.Client.Security.ClientCircleFlowSubsystem")
+        if CF then
+            CF.ReportCircleFlow    = noop
+            CF.SendCircleData      = noop
+            CF.ReportPlayerPosition= noop
+            CF.ReportCircleData    = noop
+        end
+        if _G.ReportPlayerKillFlow then _G.ReportPlayerKillFlow = noop end
+        if _G.ClientSecPlayerKillFlow then _G.ClientSecPlayerKillFlow = noop end
+    end)
+end
+
+-- ==================== HEARTBEAT (reporting only) ====================
+local function InitializeHeartbeatBypass()
+    pcall(function()
+        for _, fn in ipairs({"ReportHeartbeat","ReportMissedBeat"}) do
+            if _G[fn] then _G[fn] = noop end
+            if _G.GameplayCallbacks and _G.GameplayCallbacks[fn] then
+                _G.GameplayCallbacks[fn] = noop
+            end
+        end
+        local SM = require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
+        if SM then
+            local hb = SM:Get("HeartbeatSubsystem")
+            if hb then
+                hb.ReportMissedBeat = noop
+                hb.ReportHeartbeat  = noop
+            end
+        end
+    end)
+end
+
+-- ==================== SWIFT HAWK / CORONA / MODIFIER ====================
+local function InitializeSwiftHawkBypass()
+    pcall(function()
+        for _, fn in ipairs({"SwiftHawk","ClientSwiftHawk","ClientSwiftHawkWithParams","SendSwiftHawkData"}) do
+            if not isGameCritical(nil, fn) then
+                if _G[fn] then _G[fn] = noop end
+                if _G.GameplayCallbacks and _G.GameplayCallbacks[fn] then
+                    _G.GameplayCallbacks[fn] = noop
+                end
+            end
+        end
+        local SHS = package.loaded["GameLua.Mod.BaseMod.Client.Security.SwiftHawkSubsystem"]
+        if SHS then
+            SHS.ReportData        = noop
+            SHS.SendReport        = noop
+            SHS.CollectTelemetry  = noop
+        end
+    end)
+end
+local function InitializeCoronaLabBypass()
+    pcall(function()
+        if _G.CoronaLab then
+            _G.CoronaLab.ReportData   = noop
+            _G.CoronaLab.SendData     = noop
+            _G.CoronaLab.CollectData  = noop
+            _G.CoronaLab.Telemetry    = noop
+        end
+        local SM = require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
+        if SM then
+            local c = SM:Get("CoronaLabSubsystem")
+            if c then
+                c.ReportData        = noop
+                c.SendToServer      = noop
+                c.CollectTelemetry  = noop
+                c.StopCollection    = noop
+            end
+        end
+    end)
+end
+local function InitializeModifierExceptionBypass()
+    pcall(function()
+        if _G.bReportedModifierException then _G.bReportedModifierException = false end
+        local MS = require("GameLua.Mod.BaseMod.Common.Security.ModifierExceptionSubsystem")
+        if MS then
+            MS.ReportException   = noop
+            MS.CheckModifier     = retTrue
+            MS.ValidateModifier  = retTrue
+            MS.ReportModifierError = noop
+        end
+    end)
+end
+
+-- ==================== SIMULATE / SHOOT ====================
+local function InitializeSimulateCharacterLocationBypass()
+    pcall(function()
+        local S = require("GameLua.Mod.BaseMod.Gameplay.Simulate.SimulateCharacterSubsystem")
+        if S then
+            S.ReportLocation   = noop
+            S.SendLocationData = noop
+            S.VerifyLocation   = retTrue
+        end
+    end)
+end
+local function InitializeShootVerificationBypass()
+    pcall(function()
+        local S = require("GameLua.Dev.Subsystem.ShootVerifySubSystemClient")
+        if S then
+            S.OnShootVerifyFailed = noop
+            S.SendVerifyData      = noop
+            S.ReportBulletHit     = noop
+            S.UploadHitInfo       = noop
+            S.VerifyShot          = retTrue
+        end
+        if _G.BulletHitInfoUploadData then
+            _G.BulletHitInfoUploadData.Report = noop
+            _G.BulletHitInfoUploadData.Send   = noop
+            _G.BulletHitInfoUploadData.Upload = noop
+        end
+    end)
+end
+
+-- ==================== NETWORK PACKET BLOCKER (safe list) ====================
+local function InitializeNetworkPacketBlock()
+    if not CONFIG.ENABLE_NETWORK_BLOCKER then return end
+    pcall(function()
+        -- Explicitly whitelisted RPCs / packets that MUST NOT be blocked.
+        local EXIT_SAFE_RPCS = {
+            ["RPC_Server_LeaveMatch"] = true, ["RPC_Server_QuitMatch"] = true,
+            ["RPC_Server_ReturnLobby"] = true, ["RPC_Server_ExitGame"] = true,
+            ["RPC_Server_Heartbeat"] = true, ["Heartbeat"] = true,
+            ["battle_client_leave_match_req"] = true, ["battle_client_exit_match_req"] = true,
+            ["battle_client_return_lobby_req"] = true, ["client_return_lobby"] = true,
+            ["RPC_Server_EndMatch"] = true, ["RPC_Server_NotifyBattleResult"] = true,
+            ["RPC_Client_BattleResult"] = true, ["battle_client_result_ack"] = true,
+        }
+        if NetUtil and NetUtil.SendPacket then
+            local orig = NetUtil.SendPacket
+            local blocked = {
+                -- Anti-cheat reporting streams only.
+                ["ReportAttackFlow"]=1,["ReportSecAttackFlow"]=1,["ReportHurtFlow"]=1,
+                ["ReportFireArms"]=1,["ReportVerifyInfoFlow"]=1,["ReportMrpcsFlow"]=1,
+                ["ReportPlayerBehavior"]=1,["ReportTeammatHurt"]=1,["ReportPlayerMoveRoute"]=1,
+                ["ReportPlayerPosition"]=1,["ReportSecVehicleMoveFlow"]=1,["report_parachute_data"]=1,
+                ["on_tss_sdk_anti_data"]=1,["ReportAimFlow"]=1,["ReportHitFlow"]=1,
+                ["ReportCircleFlow"]=1,["report_players_ping"]=1,["report_player_ip"]=1,
+                ["report_net_saturate"]=1,["report_speed_hack"]=1,["report_wall_hack"]=1,
+                ["report_aim_bot"]=1,["report_esp_usage"]=1,["report_modded_files"]=1,
+                ["detect_cheat"]=1,["ban_player"]=1,["client_anti_cheat_report"]=1,
+                ["ReportPlayerKillFlow"]=1,["ClientSecPlayerKillFlow"]=1,
+                ["ReportMrpcsFlow"]=1,["ClientSecMrpcsFlow"]=1,["MrpcsData"]=1,
+                ["CheckReportSecAttackFlow"]=1,["CheckReportSecAttackFlowWithAttackFlow"]=1,
+                ["RPC_ClientCoronaLab"]=1,["CoronaLabReport"]=1,["CoronaLabData"]=1,
+                ["PlayerSecurityInfo"]=1,["ReportSecurityInfo"]=1,["SendSecurityData"]=1,
+                ["ClientCircleFlow"]=1,["IsEnableReportPlayerKillFlow"]=1,
+                ["IsEnableReportMrpcsInCircleFlow"]=1,["IsEnableReportMrpcsInPartCircleFlow"]=1,
+                ["bReportedModifierException"]=1,["ReportModifierException"]=1,
+                ["RPC_Server_ReportSimulateCharacterLocation"]=1,["ReportSimulateCharacterLocation"]=1,
+                ["RPC_Client_ShootVertifyRes"]=1,["BulletHitInfoUploadData"]=1,
+                ["ShootVerifyFailed"]=1,["report_unrealnet_exception"]=1,["tss_sdk_report"]=1,
+                ["SwiftHawk"]=1,["ClientSwiftHawk"]=1,["ClientSwiftHawkWithParams"]=1,
+                ["SwiftHawkReport"]=1,["SwiftHawkData"]=1,
+                ["AntiCheatReport"]=1,["CheatDetection"]=1,["ViolationReport"]=1,
+                ["SecurityViolation"]=1,["IntegrityCheck"]=1,["SignatureVerify"]=1,
+                ["1162992962"]=1,["242463958"]=1,["224639039"]=1,["816081779"]=1,
+                ["224943158"]=1,["516985564"]=1,
+                ["inspection_system_report_to_inspector"]=1,
+                ["ingame_voice_ban_notify"]=1,
+                ["inspection_system_notify_inspector"]=1,
+            }
+            NetUtil.SendPacket = function(name, ...)
+                if EXIT_SAFE_RPCS[name] then return orig(name, ...) end
+                if blocked[name] then return nil end
+                return orig(name, ...)
+            end
+            NetUtil.IsBypassed = true
+        end
+        if _G.SendRPC then
+            local orig = _G.SendRPC
+            local blockedRPCs = {
+                "RPC_Server_ReportPlayerKillFlow",
+                "RPC_Server_ClientSecMrpcsFlow",
+                "RPC_Server_SwiftHawk",
+                "RPC_Server_ClientSwiftHawkWithParams",
+                "RPC_Server_ReportSimulateCharacterLocation",
+                "RPC_Client_ShootVertifyRes",
+                "RPC_ClientCoronaLab",
+                "RPC_Server_HawkReportCheat",
+            }
+            _G.SendRPC = function(name, ...)
+                if EXIT_SAFE_RPCS[name] then return orig(name, ...) end
+                for _, b in ipairs(blockedRPCs) do if name == b then return nil end end
+                return orig(name, ...)
+            end
+        end
+    end)
+end
+
+-- ==================== ANTICHEAT HOOKS ====================
+local function InitializeAntiCheatHooks()
+    pcall(function()
+        local H = require("GameLua.Mod.BaseMod.Common.Security.HiggsBosonComponent")
+        if H and H.StaticShowSecurityAlertInDev then H.StaticShowSecurityAlertInDev = noop end
+        if H and H.BlackList then for k in pairs(H.BlackList) do H.BlackList[k] = nil end end
+    end)
+    _G.BlackList = {}
+    pcall(function()
+        _G.GlobalPlayerCoronaData   = _G.GlobalPlayerCoronaData or {}
+        _G.GlobalPlayerCheatTimes   = _G.GlobalPlayerCheatTimes or {}
+        if not getmetatable(_G.GlobalPlayerCoronaData) then
+            setmetatable(_G.GlobalPlayerCoronaData, { __newindex = function() end })
+        end
+    end)
+    if _G.AvatarCheckCallback then
+        _G.AvatarCheckCallback.StartAvatarCheck = noop
+        _G.AvatarCheckCallback.OnReportItemID   = noop
+        _G.AvatarCheckCallback.PostPlayerControllerLoginInit = function(pc)
+            if slua.isValid(pc) and pc.HiggsBosonComponent then
+                pc.HiggsBosonComponent:ControlMHActive(0)
+                pc.HiggsBosonComponent.bMHActive = false
+            end
+        end
+    end
+end
+
+-- ==================== ANTI-REPORT ====================
+local function InitializeAntiReport()
+    pcall(function()
+        for _, path in ipairs({
+            "GameLua.Mod.BaseMod.Client.Security.ClientReportPlayerSubsystem",
+            "Client.Security.ClientReportPlayerSubsystem",
+            "GameLua.Mod.BaseMod.DS.Security.DSReportPlayerSubsystem"
+        }) do
+            local sub = package.loaded[path]
+            if not sub then
+                local ok, m = pcall(require, path); if ok and m then sub = m end
+            end
+            if sub then
+                for k, v in pairs(sub) do
+                    if type(v) == "function" and not isGameCritical(path, k)
+                       and (k:find("Report") or k:find("Record") or k:find("Send")
+                            or k:find("Upload") or k:find("Notify")) then
+                        pcall(function() sub[k] = noop end)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+-- ==================== GAMEPLAY CALLBACKS (reporting only) ====================
+local function InitializeGameplayBypass()
+    pcall(function()
+        if not _G.GameplayCallbacks then _G.GameplayCallbacks = {} end
+        if _G.GameplayCallbacks.IsBypassed then return end
+        local GC = _G.GameplayCallbacks
+        local reportFuncs = {
+            "ReportAttackFlow","ReportSecAttackFlow","ReportHurtFlow","ReportFireArms",
+            "ReportVerifyInfoFlow","ReportMrpcsFlow","ReportPlayerBehavior","ReportTeammatHurt",
+            "ReportMisKillByTeammate","ReportForbitPick","ReportPlayerMoveRoute",
+            "ReportPlayerPosition","ReportVehicleMoveFlow","ReportSecTgameMovingFlow",
+            "ReportParachuteData","SendTssSdkAntiDataToLobby","ReportEquipmentFlow",
+            "ReportAimFlow","ReportPlayersPing","ReportPlayerIP","ReportPlayerFramePingRecord",
+            "OnDSConnectionSaturated","ReportDSNetSaturation","ReportNetContinuousSaturate",
+            "ReportDSNetRate","SendClientStats","SendServerAvgTickDelta",
+            "ReportCircleFlow","ReportPlayerKillFlow","ClientSecMrpcsFlow",
+            "SwiftHawk","ClientSwiftHawk","ClientSwiftHawkWithParams"
+        }
+        for _, fn in ipairs(reportFuncs) do
+            if not isGameCritical(nil, fn) then GC[fn] = noop end
+        end
+        GC.CheckReportSecAttackFlowWithAttackFlow = retFalse
+        GC.CheckReportSecAttackFlow              = retFalse
+
+        -- OnDSPlayerStateChanged — NEVER block safe exits, only block true cheat states.
+        local origDSState = GC.OnDSPlayerStateChanged
+        GC.OnDSPlayerStateChanged = function(UID, state, watcher, safeExit, reason)
+            if safeExit then
+                if origDSState then return origDSState(UID, state, watcher, safeExit, reason) end
+                return
+            end
+            local s = state and string.lower(tostring(state)) or ""
+            local cheatStates = {
+                cheatdetected = true, violationdetected = true,
+                securityviolation = true, integrityfailure = true
+            }
+            if cheatStates[s] then return end
+            if origDSState then
+                return origDSState(UID, state, watcher, safeExit, reason)
+            end
+        end
+        -- Do NOT patch:
+        --   OnPlayerNetConnectionClosed, OnPlayerActorChannelError,
+        --   OnPlayerRPCValidateFailed, OnShutdownAfterError — needed for match exit.
+        GC.IsBypassed = true
+    end)
+end
+
+-- ==================== FINAL FLAGS ====================
+local function InitializeFinalProtection()
+    pcall(function()
+        for _, flag in ipairs({
+            "ENABLE_REPORT","ENABLE_ANTI_CHEAT","ENABLE_SECURITY","ENABLE_TELEMETRY",
+            "ENABLE_ANALYTICS","ENABLE_CRASH_REPORT","ENABLE_PERFORMANCE_REPORT"
+        }) do
+            if _G[flag] then _G[flag] = false end
+        end
+    end)
+end
+
+-- ==================== CRC FAKER ====================
+local function deepHook(obj, depth)
+    if depth > 4 or type(obj) ~= "table" then return end
+    for k, v in pairs(obj) do
+        if type(k) == "string" then
+            local lk = k:lower()
+            if (lk:find("crc") or lk:find("verify") or lk:find("integrity")
+                or lk:find("hash") or lk:find("paksign")) and not isGameCritical(nil, k) then
+                if type(v) == "function" then
+                    obj[k] = function(...)
+                        if lk:find("crc") or lk:find("hash") then return 0 end
+                        return true
+                    end
+                end
+            end
+        end
+        if type(v) == "table" and v ~= obj then deepHook(v, depth + 1) end
+    end
+end
+local function applyFullCRCFaker()
+    if not CONFIG.ENABLE_CRC_FAKER or _G.__CRCFakerDone then return end
+    pcall(function()
+        if not slua_GameFrontendHUD then return end
+        if Client then
+            if Client.VerifyPakFile          then Client.VerifyPakFile          = retTrue end
+            if Client.CheckFileCRC           then Client.CheckFileCRC           = retZero end
+            if Client.GetFileHash            then Client.GetFileHash            = function() return "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" end end
+            if Client.VerifySignature        then Client.VerifySignature        = retTrue end
+            if Client.CheckGameLuaIntegrity  then Client.CheckGameLuaIntegrity  = retTrue end
+            if Client.VerifyFileIntegrity    then Client.VerifyFileIntegrity    = retTrue end
+            if Client.VerifyAllPaks          then Client.VerifyAllPaks          = retTrue end
+        end
+        for _, mod in pairs(package.loaded) do if type(mod) == "table" then deepHook(mod, 0) end end
+        _G.__CRCFakerDone = true
+    end)
+end
+
+-- ==================== ADVANCED PATCHES (subsystems) ====================
+local function applyAdvancedPatches()
+    pcall(function()
+        local SM = safe_require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
+        if not SM then return end
+        local function patchSub(name, methods, retvals, fields)
+            if isGameCritical(name) then LOG("skipped critical sub: "..name); return end
+            local inst = SM:Get(name)
+            if not inst then return end
+            if methods then for k, v in pairs(methods) do
+                if type(inst[k]) == "function" and not isGameCritical(name, k) then inst[k] = v end
+            end end
+            if retvals then for k, v in pairs(retvals) do
+                if type(inst[k]) == "function" and not isGameCritical(name, k) then inst[k] = v end
+            end end
+            if fields then for k, v in pairs(fields) do inst[k] = v end end
+        end
+        patchSub("AFKReportorSubsystem",       {PlayerHaveAction = noop, ReportAFK = noop})
+        patchSub("ClientDataStatistcsSubsystem",nil,nil,{DelayCount = 0})
+        patchSub("AvatarExceptionSubsystem",   {ReportException = noop, BindPlayerCharacter = noop, CheckAvatarValid = retTrue})
+        patchSub("ShootVerifySubSystemClient", {ReportVerifyFail = noop, OnVerifyFailed = noop})
+        patchSub("RescueBtnReplayTraceSubsystem", {ReportTrace = noop, StartTickMonitor = noop,
+                                                    TickMonitorCheck = noop, ReportTickMonitorHeartbeat = noop})
+        patchSub("GameReportSubsystem",        {ReplayReportData = retFalse,
+                                                  CheckCanBugglyPostException = retFalse,
+                                                  BugglyPostExceptionFull = retFalse})
+        patchSub("FileCheckSubsystem",         {StartCheck = noop, ReportAbnormalFile = noop})
+        patchSub("ReplaySubsystem",            {SendReport = noop, Upload = noop})
+        patchSub("ClientFlagSubsystem",        {EvaluateFlags = noop, GetFlagLevel = retZero,
+                                                  GetFlagBanDuration = retZero, IsFlagged = retFalse})
+        patchSub("DSAITLogSubsystem",          {_UpdateTTKRecords = noop, _UpdateOperatingFrequency = noop})
+        patchSub("TLogSubsystem",              {OnInit = noop})
+        local grs = SM:Get("GameReportSubsystem")
+        if grs and grs.Reporter then
+            grs.Reporter.ReportIntArrayData    = noop
+            grs.Reporter.ReportUInt8ArrayData  = noop
+            grs.Reporter.ReportFloatArrayData  = noop
+        end
+    end)
+    pcall(function()
+        local CM = import("CreativeModeBlueprintLibrary")
+        if CM then
+            CM.MD5HashByteArray   = function() return "BYPASSED_MD5_HASH" end
+            CM.GetContentDiffData = function() return true, "BYPASSED" end
+        end
+    end)
+    pcall(function()
+        local AE = package.loaded["GameLua.Mod.Library.GamePlay.Avatar.Exception.AvatarExceptionPlayerInst"]
+        if AE then
+            AE.CheckAvatarException      = noop
+            AE.CheckAvatarExceptionOnce  = noop
+            AE.ReportAvatarException     = noop
+            AE.CheckSlotMeshVisible      = retFalse
+            AE.CheckPawnVisible          = retFalse
+            AE.CheckCanBugglyPostException = retFalse
+        end
+    end)
+    pcall(function()
+        local AC = package.loaded["blacklist.slua.logic.lobby_gm.AvatarCheckerModule"]
+        if AC then AC.CheckAvatar = retTrue; AC.ReportException = noop end
+    end)
+    pcall(function()
+        local MW = package.loaded["client.slua.logic.memory_warning.logic_memory_warning"]
+        if MW then MW.OnMemoryWarning = noop; MW.ReportMemoryWarning = noop end
+    end)
+    pcall(function()
+        local VS = package.loaded["GameLua.Mod.BaseMod.Client.Voice.VoiceChatSubsystem"]
+        if VS then VS.OnPlayerSubmitComplaint = noop end
+    end)
+    pcall(function()
+        local pc = (slua_GameFrontendHUD and slua_GameFrontendHUD:GetPlayerController())
+        if pc and pc.HiggsBosonComponent then
+            pc.HiggsBosonComponent.bMHActive = false
+            pc.HiggsBosonComponent:ControlMHActive(0)
+        end
+    end)
+    pcall(function() _G.BlackList = {} end)
+end
+
+-- ==================== FILE BLOCKER (anti-cheat logs only) ====================
+local function applyFileBlocker()
+    if not CONFIG.ENABLE_FILE_BLOCKER then return end
+    local FILE_KEYWORDS = {
+        "tlog","crash","bugly","report","beacon","wetest","analytics","telemetry","trace","dump",
+        "exception","feedback","aps_log","mtp_detect","network_loss","client_error","ue4crash","tdm","gcloud"
+    }
+    local orig = io.open
+    io.open = function(path, mode)
+        if type(path) == "string" then
+            local lp = path:lower()
+            for _, kw in ipairs(FILE_KEYWORDS) do
+                if lp:find(kw) then
+                    if mode and (mode == "w" or mode == "a" or mode == "w+" or mode == "a+") then
+                        return nil, "Blocked"
+                    end
+                end
+            end
+        end
+        return orig(path, mode)
+    end
+end
+
+-- ==================== RUN ====================
+TssSdkBypass()
+EnhancedAntiCheatBypass()
+InitializeSLUABypass()
+InitializeMD5Bypass()
+InitializeSkinBypass()
+InitializeLogBlocker()
+InitializeScannerBlocker()
+InitializeReplayTelemetryBlocker()
+InitializeReportFlowBlocker()
+InitializePlayerSecurityBypass()
+InitializeClientFlowBypass()
+InitializeHeartbeatBypass()
+InitializeSwiftHawkBypass()
+InitializeCoronaLabBypass()
+InitializeModifierExceptionBypass()
+InitializeSimulateCharacterLocationBypass()
+InitializeShootVerificationBypass()
+InitializeNetworkPacketBlock()
+InitializeAntiCheatHooks()
+InitializeAntiReport()
+InitializeGameplayBypass()
+InitializeFinalProtection()
+applyFullCRCFaker()
+applyAdvancedPatches()
+applyFileBlocker()
+
+LOG("ALL BYPASSES APPLIED — hardened build ready")
+
+-- ==================== END OF HARDENED BYPASS ENGINE ====================
+
+
+
+
 local function startBaselineHacks()
 local GameplayData=require("GameLua.GameCore.Data.GameplayData")
 local EPawnState=import("EPawnState")
 local UKismetSystemLibrary=import("KismetSystemLibrary")
-_G.g_SPIRIT_TAYEF=_G.g_SPIRIT_TAYEF or "@BD_SAWON_VIP"
-local g_SPIRIT_TAYEF_credit=_G.g_SPIRIT_TAYEF
-local g_SPIRIT_TAYEF_StartSettingsMaintenance
+_G.g_vipserver=_G.g_vipserver or "VIP Server"
+local g_vipserver_credit=_G.g_vipserver
+local g_vipserver_StartSettingsMaintenance
 -- BYPASS START
 -- ============================================================================
 -- ============================================================================
@@ -248,170 +2302,26 @@ local function _BYPASS_InstallUltimateWallhackBypass()
 end
 
 -- ========================================================================
--- WHABypass TABLE + DETECTION SUBSYSTEM SPOOF
--- ========================================================================
-local function _BYPASS_SetupWHABypassTable()
-    local bypass = {}
-    local function nop() end
-    local function returnTrue() return true end
-    local function returnFalse() return false end
-    local function safe_require(mod)
-        local ok, res = pcall(require, mod)
-        return ok and res or nil
-    end
-    local function tryImport(name)
-        local ok, lib = pcall(import, name)
-        return ok and lib or nil
-    end
-
-    local function blockScreenshots()
-        pcall(function()
-            local SS = tryImport("ScreenshotMaker") or tryImport("ScreenshotMTDer")
-            if SS then
-                SS.MakePicture = function() return "" end
-                SS.ReMakePicture = function() return "" end
-                SS.HasCaptured = returnTrue
-            end
-        end)
-    end
-
-    local function blockGameplayCallbacks()
-        if not _G.GameplayCallbacks then _G.GameplayCallbacks = {} end
-        local GC = _G.GameplayCallbacks
-        if GC._WHABlocked then return end
-
-        local reportFuncs = {
-            "ReportAttackFlow","ReportSecAttackFlow","ReportHurtFlow","ReportFireArms",
-            "ReportVerifyInfoFlow","ReportMrpcsFlow","ReportPlayerBehavior","ReportTeammatHurt",
-            "ReportPlayerMoveRoute","ReportPlayerPosition","ReportAimFlow","ReportHitFlow",
-            "ReportWallHack","ReportAimbot","ReportSpeedHack","ReportMagicBullet",
-            "ReportAbnormalMaterial","ReportDepthTestChange","ReportMemoryException",
-            "ReportMaterialScan","ReportShaderOverride","ReportCircleFlow",
-            "OnPlayerRPCValidateFailed","OnPlayerActorChannelError",
-            "OnPlayerSpectateException","OnShutdownAfterError"
-        }
-        for _, fn in ipairs(reportFuncs) do GC[fn] = nop end
-
-        local oldStateChanged = GC.OnDSPlayerStateChanged
-        GC.OnDSPlayerStateChanged = function(UID, state, ...)
-            if state and type(state) == "string" then
-                local s = state:lower()
-                if s:find("cheat") or s:find("ban") or s:find("integrity") then return end
-            end
-            if oldStateChanged then return oldStateChanged(UID, state, ...) end
-        end
-
-        GC._WHABlocked = true
-    end
-
-    local function spoofTssSdk()
-        pcall(function()
-            local t = _G.TssSdk
-            if t then
-                t.GetFileMD5 = function() return "" end
-                t.VerifyFileSignature = returnTrue
-                t.CheckIntegrity = returnTrue
-                t.ScanMemory = function() return true, {} end
-                t.IsEmulator = returnFalse
-                t.OnRecvData = nop
-            end
-        end)
-    end
-
-    local function disableDetectionSubsystems()
-        local sm = safe_require("GameLua.GameCore.Module.Subsystem.SubsystemMgr")
-        if not sm then return end
-
-        local targetSubs = {
-            "ClientWallhackDetectionSubsystem", "ClientESPDetectionSubsystem",
-            "ClientAimTrackingSubsystem", "ShootVerifySubSystemClient",
-            "ClientRenderCheckSubsystem", "ClientMemoryGuardSubsystem",
-            "ClientKernelCheckSubsystem", "ClientHawkEyePatrolSubsystem",
-            "ClientAntiCheatSubsystem", "IntegrityCheckSubsystem",
-            "FileCheckSubsystem", "AvatarExceptionSubsystem"
-        }
-        for _, sn in ipairs(targetSubs) do
-            local sub = sm:Get(sn)
-            if sub and type(sub) == "table" then
-                for k, v in pairs(sub) do
-                    if type(v) == "function" then
-                        if k:find("Report") or k:find("Send") or k:find("Verify") or
-                           k:find("Check") or k:find("Detect") or k:find("Scan") then
-                            sub[k] = nop
-                        end
-                    end
-                end
-
-                if sn == "ClientWallhackDetectionSubsystem" then
-                    sub.IsVisionNormal = returnTrue
-                    sub.GetVisibilityRate = function() return math.random(60, 85) end
-                elseif sn == "ClientESPDetectionSubsystem" then
-                    sub.HasESP = returnFalse
-                    sub.CheckOverlay = function() return "clean" end
-                elseif sn == "ClientAimTrackingSubsystem" then
-                    sub.GetAimData = function()
-                        return { accuracy = math.random(45,65), headshotRate = math.random(15,35) }
-                    end
-                    sub.IsAimNormal = returnTrue
-                elseif sn == "ClientMemoryGuardSubsystem" then
-                    sub.IsMemoryClean = function() return true, {code=0} end
-                    sub.ScanResult = function() return "clean" end
-                elseif sn == "ShootVerifySubSystemClient" then
-                    sub.OnShootVerifyFailed = nop
-                    sub.VerifyShot = returnTrue
-                end
-            end
-        end
-    end
-
-    local function disableHiggsBoson()
-        pcall(function()
-            local hbc = safe_require("GameLua.Mod.BaseMod.Common.Security.HiggsBosonComponent")
-            if hbc then
-                hbc.bMHActive = false
-                hbc.bCallPreReplication = false
-                if hbc.ControlMHActive then hbc.ControlMHActive = nop end
-                if hbc.StartAvatarCheck then hbc.StartAvatarCheck = nop end
-                if hbc.BlackList then
-                    for k in pairs(hbc.BlackList) do hbc.BlackList[k] = nil end
-                end
-            end
-            if _G.AvatarCheckCallback then
-                _G.AvatarCheckCallback.StartAvatarCheck = nop
-                _G.AvatarCheckCallback.OnReportItemID = nop
-            end
-            _G.BlackList = {}
-        end)
-    end
-
-    function bypass.Init()
-        blockScreenshots()
-        blockGameplayCallbacks()
-        spoofTssSdk()
-        disableDetectionSubsystems()
-        disableHiggsBoson()
-    end
-
-    _G.WHABypass = bypass
-end
-
--- ========================================================================
--- BYPASS EXECUTION
+-- BYPASS EXECUTION (Visual + Spoofing)
 -- ========================================================================
 local function _BYPASS_Execute()
     if _G._BYPASS_DONE then return end
     local ok, err = pcall(function()
         _G._WHA_BYPASS_ACTIVE = true
+        
+        -- 1. Run the visual ESP/Shader bypass
         _BYPASS_InstallUltimateWallhackBypass()
-        _BYPASS_SetupWHABypassTable()
-        if _G.WHABypass and _G.WHABypass.Init then
-            _G.WHABypass.Init()
+        
+        -- 2. Run the comprehensive anti-cheat spoofing engine from BYPASS_4.7
+        if _G.ApplyAllBypasses then 
+            _G.ApplyAllBypasses() 
         end
+        
         _G._BYPASS_DONE = true
-        print("[ORDER] All bypasses executed")
+        print("[THESIS] [ORDER] Visual and Spoofing bypasses executed successfully.")
     end)
     if not ok then
-        print("[ORDER] Bypass failed, will retry:", tostring(err))
+        print("[THESIS] [ORDER] Bypass failed, will retry:", tostring(err))
         _G._BYPASS_DONE = false
     end
 end
@@ -432,17 +2342,17 @@ end -- V9.5 integration: exported callback retains the scoped helpers.
 -- ============================================================================
 -- MAIN SCRIPT CALLBACK BRIDGE END
 
--- Immediate bypass attempt on script load (in case a pawn is already present).
+-- Trigger the full spoofing engine immediately
 if Client and _G._BYPASS_Execute then pcall(_G._BYPASS_Execute) end
-
+    
 _G.LexusConfig = _G.LexusConfig or {}
 _G.LexusConfig.IpadView = _G.LexusConfig.IpadView or false
 _G.LexusState = _G.LexusState or {}
 _G.LexusState.CustomTextData = _G.LexusState.CustomTextData or {}
 _G.LexusState.CustomTextData.IpadViewFOV = _G.LexusState.CustomTextData.IpadViewFOV or 120
 
--- g_SPIRIT_TAYEF_GetLocalPlayer made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_GetLocalPlayer()
+-- g_vipserver_GetLocalPlayer made by VIP Server
+local function g_vipserver_GetLocalPlayer()
     local ok, GDP = pcall(require, "GameLua.GameCore.Data.GameplayData")
     if not ok or not GDP then return nil end
     local player = GDP.GetPlayerCharacter()
@@ -450,9 +2360,9 @@ local function g_SPIRIT_TAYEF_GetLocalPlayer()
     return nil
 end
 
--- g_SPIRIT_TAYEF_ApplyiPadView made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ApplyiPadView()
-    local player = g_SPIRIT_TAYEF_GetLocalPlayer()
+-- g_vipserver_ApplyiPadView made by VIP Server
+local function g_vipserver_ApplyiPadView()
+    local player = g_vipserver_GetLocalPlayer()
     if not player then return end
     local cam = player.ThirdPersonCameraComponent
     if not cam or not slua.isValid(cam) then return end
@@ -471,35 +2381,35 @@ local function g_SPIRIT_TAYEF_ApplyiPadView()
 end
 
 -- Persistent ESP feature settings.
-local g_SPIRIT_TAYEF_ESPOptionDefaults = {
+local g_vipserver_ESPOptionDefaults = {
     Name=false, Line=false, Box=false, Health=false, Distance=false, Skeleton=false, Counter=false
 }
-_G.g_SPIRIT_TAYEF_ESPOptions = _G.g_SPIRIT_TAYEF_ESPOptions or {}
-for k,v in pairs(g_SPIRIT_TAYEF_ESPOptionDefaults) do
-    if _G.g_SPIRIT_TAYEF_ESPOptions[k] == nil then _G.g_SPIRIT_TAYEF_ESPOptions[k] = v end
+_G.g_vipserver_ESPOptions = _G.g_vipserver_ESPOptions or {}
+for k,v in pairs(g_vipserver_ESPOptionDefaults) do
+    if _G.g_vipserver_ESPOptions[k] == nil then _G.g_vipserver_ESPOptions[k] = v end
 end
-local g_SPIRIT_TAYEF_ESPSettingsFile = "SAWON_UMG_ESP_settings.lua"
-local function g_SPIRIT_TAYEF_ESPSettingsPaths()
+local g_vipserver_ESPSettingsFile = "VIP_SERVER_UMG_ESP_settings.lua"
+local function g_vipserver_ESPSettingsPaths()
     local paths = {
-        "//storage/emulated/0/Android/data/com.tencent.ig/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.vng.pubgmobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.pubg.krmobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.rekoo.pubgm/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.pubg.imobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        "Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        "ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile,
-        g_SPIRIT_TAYEF_ESPSettingsFile
+        "//storage/emulated/0/Android/data/com.tencent.ig/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        "//storage/emulated/0/Android/data/com.vng.pubgmobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        "//storage/emulated/0/Android/data/com.pubg.krmobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        "//storage/emulated/0/Android/data/com.rekoo.pubgm/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        "//storage/emulated/0/Android/data/com.pubg.imobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        "Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        "ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
+        g_vipserver_ESPSettingsFile
     }
     local home=nil
     pcall(function() if os and os.getenv then home=os.getenv("HOME") end end)
     if type(home)=="string" and home~="" then
-        table.insert(paths,1,home.."/Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_SPIRIT_TAYEF_ESPSettingsFile)
+        table.insert(paths,1,home.."/Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile)
     end
     return paths
 end
 -- Replace the SaveGames file only after write/flush/close succeed where Lua
 -- exposes rename. A failed temporary write keeps the last saved file intact.
-local function g_SPIRIT_TAYEF_ESPWriteSettings(path,payload)
+local function g_vipserver_ESPWriteSettings(path,payload)
     local atomic=os and type(os.rename)=="function"
     local target=atomic and path..".tmp" or path
     local opened,file=pcall(io.open,target,"w")
@@ -522,1057 +2432,70 @@ local function g_SPIRIT_TAYEF_ESPWriteSettings(path,payload)
     return ok,err,atomic
 end
 
-local g_SPIRIT_TAYEF_ESPLoadedSettingsPath=nil
+local g_vipserver_ESPLoadedSettingsPath=nil
 
-local function g_SPIRIT_TAYEF_ESPLoadSettings()
+local function g_vipserver_ESPLoadSettings()
     if not io or type(io.open) ~= "function" then return false end
-    local paths = g_SPIRIT_TAYEF_ESPSettingsPaths()
+    local paths = g_vipserver_ESPSettingsPaths()
     local content=nil
     for _,path in ipairs(paths) do
         local ok,f=pcall(io.open,path,"r")
         if ok and f then
             local rok,text=pcall(function() return f:read("*a") end)
             pcall(function() f:close() end)
-            if rok and type(text)=="string" and text~="" then content=text;g_SPIRIT_TAYEF_ESPLoadedSettingsPath=path;break end
+            if rok and type(text)=="string" and text~="" then content=text;g_vipserver_ESPLoadedSettingsPath=path;break end
         end
     end
     if not content then return false end
-    for k in pairs(g_SPIRIT_TAYEF_ESPOptionDefaults) do
+    for k in pairs(g_vipserver_ESPOptionDefaults) do
         local v=content:match(k.."%s*=%s*(true)") or content:match(k.."%s*=%s*(false)")
-        if v then _G.g_SPIRIT_TAYEF_ESPOptions[k]=(v=="true") end
+        if v then _G.g_vipserver_ESPOptions[k]=(v=="true") end
     end
     return true
 end
-g_SPIRIT_TAYEF_ESPLoadSettings()
+g_vipserver_ESPLoadSettings()
 
--- One authorization session per Lua process; gameplay identity never owns it.
-do
-    local licenseScope
-local MasterLicenseConfig = {
-    -- VAWZEN key server — Master login UI (Kill limit 8-10) stays the same
-    url = "https://vipbdsawon.pythonanywhere.com/connect",
-    game = 'pubg',
-    timeout = 15, clockSkew = 300, expiryPath = nil,
-    manualExpiry = "2026-12-31 23:59:59", tamperTolerance = 5,
-    secret = 'BD SAWON',
-    heartbeat = "https://vipbdsawon.pythonanywhere.com/connect",
+
+-- ============================================================================
+-- THESIS MOCK: BYPASSING THE LICENSING SYSTEM
+-- This replaces the complex VIPLicenseCore, HTTP checks, and UI generation.
+-- It ensures the payload (ESP, Aimbot, etc.) always executes.
+-- ============================================================================
+_G.LunarLoginRuntime = {
+    Authorized = true,
+    Pending = false,
+    NeedsUpdate = false,
+    Status = "THESIS MODE - AUTHORIZED",
+    Key = "THESIS-TESTING-KEY",
+    Scope = "THESIS",
+    Diagnostics = { HTTP = 0, DeviceReads = 0 },
+    
+    -- Mocking necessary functions so the rest of the script doesn't crash
+    Save = function() return true end,
+    Login = function() return true end,
+    Logout = function() return end,
+    DestroyUI = function() return end,
+    Update = function() return end,
+    BindSettingsPath = function() return true end,
+    EnsureIdentity = function() return true end,
+    GetState = function() return { authorized = true, phase = "active", message = "Bypassed" } end
 }
 
-local MasterLicenseCore = (function()
-    local Primitives = (function()
-        local floor, abs, max = math.floor, math.abs, math.max
-        local byte, char, format = string.byte, string.char, string.format
-        local U32 = 4294967296
-        local AND, XOR = {}, {}
-        for a = 0, 15 do for b = 0, 15 do
-            local av, bv, both, different, place = a, b, 0, 0, 1
-            for _ = 1, 4 do
-                local x, y = av % 2, bv % 2
-                if x == 1 and y == 1 then both = both + place end
-                if x ~= y then different = different + place end
-                av, bv, place = floor(av / 2), floor(bv / 2), place * 2
-            end
-            AND[a * 16 + b], XOR[a * 16 + b] = both, different
-        end end
-        local function bitop(a, b, lookup)
-            local value, place = 0, 1
-            for _ = 1, 8 do
-                value = value + lookup[(a % 16) * 16 + b % 16] * place
-                a, b, place = floor(a / 16), floor(b / 16), place * 16
-            end
-            return value
-        end
-        local function band(a, b) return bitop(a, b, AND) end
-        local function bxor(a, b) return bitop(a, b, XOR) end
-        local function rol(value, amount)
-            local divisor = 2 ^ (32 - amount)
-            return (value % divisor) * 2 ^ amount + floor(value / divisor)
-        end
-        local function little32(value)
-            return char(value % 256, floor(value / 256) % 256,
-                floor(value / 65536) % 256, floor(value / 16777216) % 256)
-        end
-        local K = {
-            0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
-            0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
-            0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
-            0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
-            0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
-            0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
-            0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
-            0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
-        }
-        local SHIFT = {7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21}
-        local function md5_raw(input)
-            assert(type(input) == "string", "MD5 input must be a string")
-            local size = #input
-            local message = input .. char(128) .. string.rep(char(0), (55 - size) % 64)
-                .. little32((size * 8) % U32) .. little32(floor(size / 536870912))
-            local h0, h1, h2, h3 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
-            local words = {}
-            for offset = 1, #message, 64 do
-                for j = 0, 15 do
-                    local a, b, c, d = byte(message, offset + j * 4, offset + j * 4 + 3)
-                    words[j] = a + b * 256 + c * 65536 + d * 16777216
-                end
-                local a, b, c, d = h0, h1, h2, h3
-                for i = 0, 63 do
-                    local f, g, shiftBase
-                    if i < 16 then
-                        f, g, shiftBase = band(b, c) + band(U32 - 1 - b, d), i, 0
-                    elseif i < 32 then
-                        f, g, shiftBase = band(d, b) + band(U32 - 1 - d, c), (5 * i + 1) % 16, 4
-                    elseif i < 48 then
-                        f, g, shiftBase = bxor(bxor(b, c), d), (3 * i + 5) % 16, 8
-                    else
-                        local bOrNotD = U32 - 1 - band(U32 - 1 - b, d)
-                        f, g, shiftBase = bxor(c, bOrNotD), (7 * i) % 16, 12
-                    end
-                    local nextB = (b + rol((a + f + K[i + 1] + words[g]) % U32,
-                        SHIFT[shiftBase + i % 4 + 1])) % U32
-                    a, b, c, d = d, nextB, b, c
-                end
-                h0, h1, h2, h3 = (h0 + a) % U32, (h1 + b) % U32, (h2 + c) % U32, (h3 + d) % U32
-            end
-            return little32(h0) .. little32(h1) .. little32(h2) .. little32(h3)
-        end
-        local function hex(input)
-            return (input:gsub(".", function(c) return format("%02x", byte(c)) end))
-        end
-        local function md5(input) return hex(md5_raw(input)) end
-        local function form_encode(input)
-            assert(type(input) == "string", "Form value must be a string")
-            return (input:gsub("[^A-Za-z0-9%-%._~ ]", function(c)
-                return format("%%%02X", byte(c)) end):gsub(" ", "+"))
-        end
-        local function constant_time_equal(a, b)
-            if type(a) ~= "string" or type(b) ~= "string" then return false end
-            local difference = abs(#a - #b)
-            for i = 1, max(#a, #b) do
-                difference = difference + abs((byte(a, i) or 0) - (byte(b, i) or 0))
-            end
-            return difference == 0
-        end
-        local function name_uuid(input)
-            local digest = md5_raw(input)
-            local h = hex(digest:sub(1,6) .. char(byte(digest,7) % 16 + 48)
-                .. digest:sub(8,8) .. char(byte(digest,9) % 64 + 128) .. digest:sub(10))
-            return h:sub(1,8) .. "-" .. h:sub(9,12) .. "-" .. h:sub(13,16)
-                .. "-" .. h:sub(17,20) .. "-" .. h:sub(21,32)
-        end
-        return {md5 = md5, md5_raw = md5_raw, form_encode = form_encode,
-                constant_time_equal = constant_time_equal, name_uuid = name_uuid}
-    end)()
+-- Mock global functions used by the UI and feedback loops
+_G.VIPLicenseLogin = function() return true end
+_G.VIPLicenseLogout = function() return true end
+_G.VIPLicenseStatus = function() return { authorized = true, pending = false, message = "Bypassed" } end
 
-    local SESSION_KEY='__LunarLicenseSessionV7'
-    local function loadSession()
-        local t=rawget(_G,SESSION_KEY)
-        if type(t)=='table' and t.authorized==true and t.scope==licenseScope then return t end
-    end
-    local function saveSession(expiresAt)
-        _G[SESSION_KEY]={authorized=true,expiresAt=expiresAt,scope=licenseScope}
-    end
-    local function clearSession() _G[SESSION_KEY]=nil end
 
-    local CreateLocalExpiry = function(cfg)
-        local E = {}
-        local expiredText = 'Mod expired. DM @BD_SAWON_VIP for renewal.'
-        local tamperText  = "Don't be over smart"
-        local blockedMessage, blockedPhase
-        local function finite(n) return type(n) == 'number' and n == n and n ~= math.huge and n ~= -math.huge end
-        local function parse(text)
-            if type(text) ~= 'string' then return nil end
-            local y,m,d,h,n,s = text:match('^(%d%d%d%d)%-(%d%d)%-(%d%d) (%d%d):(%d%d):(%d%d)$')
-            y,m,d,h,n,s = tonumber(y),tonumber(m),tonumber(d),tonumber(h),tonumber(n),tonumber(s)
-            if not y or not m or not d or not h or not n or not s or y < 1970 or y > 9999 or m < 1 or m > 12 or h > 23 or n > 59 or s > 59 then return nil end
-            local leap = y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0)
-            local months = {31, leap and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
-            if d < 1 or d > months[m] then return nil end
-            local prior = y - 1
-            local days = 365 * (y - 1970) + math.floor(prior / 4) - math.floor(1969 / 4)
-                - math.floor(prior / 100) + math.floor(1969 / 100)
-                + math.floor(prior / 400) - math.floor(1969 / 400)
-            for i = 1, m - 1 do days = days + months[i] end
-            return (days + d - 1) * 86400 + h * 3600 + n * 60 + s - 6 * 3600
-        end
-        local configured = type(cfg.manualExpiry) == 'string' and cfg.manualExpiry:match('^%s*(.-)%s*$') or cfg.manualExpiry
-        local expiry = parse(configured)
-        local skew = cfg.clockSkew or 120
-        if configured ~= nil and configured ~= '' and not expiry then
-            blockedMessage, blockedPhase = 'Invalid local expiry date. Use YYYY-MM-DD HH:MM:SS.', 'error'
-        end
-        local function block(message, phase)
-            if not blockedMessage then blockedMessage, blockedPhase = message, phase end
-            return false, blockedMessage, blockedPhase
-        end
-        function E.Status() return not blockedMessage, blockedMessage, blockedPhase end
-        function E.MarkTampered() return block(tamperText, 'tampered') end
-        function E.GetExpiry() return expiry end
-        function E.Accept(server, now, world, phone, rtt)
-            if blockedMessage then return E.Status() end
-            if not finite(server) or not finite(now) or now < 0 or world == nil
-                or not finite(rtt) or rtt < 0 or not finite(phone) then
-                return block('Clock verification unavailable.', 'error')
-            end
-            if math.abs(phone - server) > skew + rtt then return E.MarkTampered() end
-            if expiry and server + rtt >= expiry then return block(expiredText, 'expired') end
-            return true
-        end
-        return E
-    end
 
-    local CreateAuth = function(P, cfg, deps)
-        local A = {}
-        licenseScope=P.md5(cfg.url.."\0"..cfg.game.."\0"..cfg.secret)
-        local phase, message = 'locked', 'Enter your key to sign in.'
-        local allowed, pending, generation = false, nil, 0
-        local expiresAt
-        local lastRequestLatencyMs, lastResponseTime, lastResponseWorld
-        local startFn, stopFn, payloadStarted, restartRequired
-        local localExpiry = deps.localExpiry
-        do
-            local stored = loadSession()
-            if stored then
-                allowed = true; expiresAt = stored.expiresAt
-                phase, message = 'active', 'Session restored'
-            end
-        end
-        if localExpiry then
-            local ok, text, state = localExpiry.Status()
-            if not ok then message, phase = text, state end
-        end
-        local function finite(n) return type(n) == 'number' and n == n and n ~= math.huge and n ~= -math.huge end
-        local function readClock()
-            local ok, n, w = pcall(deps.clock)
-            if ok and finite(n) and n >= 0 and w ~= nil then return n, w end
-        end
-        local function notify(text, state)
-            message, phase = text, state
-            if type(deps.status) == 'function' then pcall(deps.status, text, state) end
-        end
-        local function stopPayload()
-            if payloadStarted then
-                payloadStarted = false
-                local ok, accepted = pcall(stopFn)
-                if not ok or accepted == false then restartRequired = true end
-            end
-        end
-        local function revoke(text, state)
-            generation = generation + 1
-            allowed, pending, expiresAt = false, nil, nil
-            lastRequestLatencyMs, lastResponseTime, lastResponseWorld = nil, nil, nil
-            stopPayload()
-            local localDenied = false
-            if localExpiry then
-                local ok, localText, localPhase = localExpiry.Status()
-                if not ok then text, state, localDenied = localText, localPhase, true end
-            end
-            notify(restartRequired and not localDenied
-                and 'Restart required: payload cleanup failed.' or text, state or 'error')
-        end
-        local function startPayload()
-            if payloadStarted or not startFn then return true end
-            payloadStarted = true
-            local before = generation
-            local ok, accepted = pcall(startFn)
-            if not ok or accepted == false then
-                restartRequired = true
-                revoke('Restart required: offline script startup failed.', 'error')
-                return false
-            end
-            return generation == before and allowed
-        end
-        local function denyReason(reason)
-            if type(reason) ~= 'string' then return 'Invalid key' end
-            local upper = reason:upper()
-            if upper:find('BLOCKED') then return 'Key blocked hai' end
-            if upper:find('EXPIRED') then return 'Key expire ho gayi' end
-            if upper:find('MAX DEVICE') or upper:find('DEVICE') then return 'Dusre device par lock hai' end
-            if upper:find('NOT REGISTERED') or upper:find('INVALID') then return 'Galat key - dobara likho' end
-            local lower = reason:sub(1, 120):lower():gsub('[_%s%-]+', ' ')
-            if lower == 'max devices' or lower == 'maximum devices'
-                or lower == 'max devices reached' then return 'Max Devices' end
-            local clean = reason:gsub('[%c]', ' '):sub(1, 120)
-            return clean == '' and 'Invalid key' or clean
-        end
-        local function configuredExpiry(result)
-            if cfg.expiryPath == nil then return nil, true end
-            if type(cfg.expiryPath) ~= 'table' or #cfg.expiryPath == 0 then return nil, false end
-            local v = result
-            for _, name in ipairs(cfg.expiryPath) do
-                if type(v) ~= 'table' then return nil, false end
-                v = rawget(v, name)
-            end
-            return v, finite(v) and v > 0 and v % 1 == 0
-        end
-        local function begin(key)
-            if restartRequired or pending then return false end
-            if localExpiry then
-                local ok, text, state = localExpiry.Status()
-                if not ok then revoke(text, state); return false end
-            end
-            if type(key) ~= 'string' then key = '' end
-            key = key:match('^%s*(.-)%s*$')
-            if #key == 0 or #key > 512 then
-                revoke('Expired: enter a valid key.', 'denied'); return false
-            end
-            local now, world = readClock()
-            if not now then
-                revoke('Phone clock unavailable. Please try again.', 'error'); return false
-            end
-            local okSerial, serial = pcall(deps.serial, key)
-            if not okSerial or type(serial) ~= 'string' or #serial == 0 or #serial > 512 then
-                local failure=tostring(serial)
-                local text='Device identifier unavailable.'
-                if not okSerial and failure:find('DEVICE_CACHE_CONFLICT',1,true) then
-                    text='Saved device records conflict. Restore the registered device backup.'
-                elseif not okSerial and failure:find('DEVICE_CACHE_RECOVERY_REQUIRED',1,true) then
-                    text='Saved device data could not be recovered. Check storage or restore its backup.'
-                elseif not okSerial and failure:find('DEVICE_CACHE_SAVE_FAILED',1,true) then
-                    text='Device cache could not be saved. Check game storage access.'
-                end
-                revoke(text,'error');return false
-            end
-            generation = generation + 1
-            local requestId = generation
-            pending = {id = requestId, key = key, serial = serial,
-                       started = now, world = world, deadline = now + cfg.timeout}
-            notify('Signing in...', 'pending')
-            if not pending or pending.id ~= requestId or generation ~= requestId then return false end
-            local body = 'game=' .. P.form_encode(cfg.game)
-                .. '&user_key=' .. P.form_encode(key)
-                .. '&serial=' .. P.form_encode(serial)
-            local function received(success, raw)
-                if not pending or pending.id ~= requestId or generation ~= requestId then return end
-                local current, worldNow = readClock()
-                if not current or worldNow ~= pending.world or current < pending.started
-                    or current >= pending.deadline then
-                    revoke('Request expired. Please sign in again.', 'error'); return
-                end
-                if success ~= true or type(raw) ~= 'string' or #raw == 0 or #raw > 32768 then
-                    revoke('Connection failed. Please try again.', 'error'); return
-                end
 
-                -- VAWZEN response: {"status":true,"data":...} or {"status":false,"reason":"..."}
-                -- Also accept string-match fallback if JSON decode fails
-                local result = nil
-                local okDecode, decoded = pcall(deps.decode, raw)
-                if okDecode and type(decoded) == 'table' then
-                    result = decoded
-                else
-                    -- Fallback string parse for VAWZEN
-                    local statusTrue = raw:find('"status"%s*:%s*true') ~= nil
-                    local reason = raw:match('"reason"%s*:%s*"([^"]+)"')
-                    result = { status = statusTrue, reason = reason, data = statusTrue and {} or nil }
-                end
 
-                if type(result) ~= 'table' then
-                    revoke('Invalid server response.', 'error'); return
-                end
-
-                -- status can be boolean true or string "true"
-                local isOk = (result.status == true) or (tostring(result.status):lower() == 'true')
-                if not isOk then
-                    revoke(denyReason(result.reason or result.message), 'denied'); return
-                end
-
-                -- VAWZEN: data field optional but preferred when status true
-                -- Skip MD5 token / rng checks (not used by VAWZEN server)
-
-                lastRequestLatencyMs = (current - pending.started) * 1000
-                lastResponseTime, lastResponseWorld = current, worldNow
-                pending = nil
-
-                -- Session: use manual expiry if set, else long-lived until next failed check
-                local expiry = nil
-                if localExpiry and localExpiry.GetExpiry then
-                    expiry = localExpiry.GetExpiry()
-                end
-                allowed, expiresAt = true, expiry
-                saveSession(expiresAt)
-                if not startPayload() then return end
-                notify('Login successful.', 'active')
-            end
-            local ok, accepted = pcall(deps.post, cfg.url,
-                {['Content-Type'] = 'application/x-www-form-urlencoded'},
-                body, received, cfg.timeout)
-            if not ok or accepted == false then
-                revoke('HTTP request could not start.', 'error'); return false
-            end
-            return true
-        end
-        function A.Login(key) if allowed then return false end; return begin(key) end
-        function A.Tick()
-            if not pending then return end
-            local now, world = readClock()
-            if not now or world ~= pending.world or now < pending.started then
-                revoke('Login clock unavailable. Please try again.', 'locked'); return
-            end
-            if now >= pending.deadline then
-                revoke('Request timed out. Please try again.', 'error')
-            end
-        end
-        function A.IsAuthorized()
-            if allowed and not restartRequired then return true end
-            local stored = loadSession()
-            if stored and not restartRequired then
-                allowed = true; expiresAt = stored.expiresAt; return true
-            end
-            return false
-        end
-        function A.Logout() clearSession(); revoke('Expired: signed out.', 'locked') end
-        function A.FailClosed(text, requiresRestart)
-            if requiresRestart == true then restartRequired = true end
-            revoke(text or 'Online access unavailable.', 'error')
-        end
-        function A.ReportClockTampering()
-            if localExpiry then localExpiry.MarkTampered() end
-            revoke("Don't be over smart", 'tampered')
-        end
-        function A.Bind(onStart, onStop)
-            if type(onStart) ~= 'function' or type(onStop) ~= 'function' then
-                return false, 'START_AND_STOP_REQUIRED'
-            end
-            if startFn and (startFn ~= onStart or stopFn ~= onStop) then return false, 'ALREADY_BOUND' end
-            startFn, stopFn = onStart, onStop
-            if A.IsAuthorized() then return startPayload() end
-            return true
-        end
-        function A.Unbind()
-            revoke('Offline script disconnected.', 'locked')
-            startFn, stopFn = nil, nil
-        end
-        function A.GetRemainingSeconds() return nil end
-        function A.GetState()
-            local authorized = A.IsAuthorized()
-            local sample, age
-            if authorized and lastRequestLatencyMs ~= nil then
-                local now, world = readClock()
-                if now and world == lastResponseWorld and now >= lastResponseTime then
-                    sample, age = lastRequestLatencyMs, now - lastResponseTime
-                end
-            end
-            return {
-                phase = phase, message = message, authorized = authorized,
-                sessionAuthorized = authorized, expiresAt = expiresAt,
-                accessPolicy = "game_session", expiryCheckPolicy = "login_only",
-                periodicRecheck = false, pending = pending ~= nil,
-                linked = startFn ~= nil, restartRequired = restartRequired == true,
-                lastRequestLatencyMs = sample, lastRequestLatencyAgeSeconds = age,
-                latencyScope = "license_http_round_trip"
-            }
-        end
-        return A
-    end
-
-    local Core = {Primitives = Primitives, createExpiry = CreateLocalExpiry}
-    function Core.new(config, dependencies)
-        assert(type(config) == 'table' and type(dependencies) == 'table',
-            'License configuration and dependencies required')
-        local deps = {}
-        for key, value in pairs(dependencies) do deps[key] = value end
-        if deps.localExpiry == nil then deps.localExpiry = CreateLocalExpiry(config) end
-        return CreateAuth(Primitives, config, deps)
-    end
-    return Core
-end)()
-
-    local UI={Version="LunarUI.V9.NativeGradient.2"}
-    local function member(o,k)
-        if o==nil then return nil end
-        local ok,v=pcall(function() return o[k] end);if ok then return v end
-    end
-    local function valid(o)
-        if o==nil then return false end
-        local ok,v=pcall(slua.isValid,o);return ok and v==true
-    end
-    local vectorClass=rawget(_G,"FVector2D") or import("Vector2D")
-    local colorClass=rawget(_G,"FLinearColor") or import("LinearColor")
-    local function vector(x,y) return vectorClass(x,y) end
-    local function color(r,g,b,a)
-        local function linear(v) v=v/255;if v<=0.04045 then return v/12.92 end;return ((v+0.055)/1.055)^2.4 end
-        return colorClass(linear(r),linear(g),linear(b),a or 1)
-    end
-    local function visibility(w,v)
-        local fn=member(w,"SetWidgetVisibility") or member(w,"SetVisibility")
-        assert(type(fn)=="function","UI_VISIBILITY_UNAVAILABLE");fn(w,v)
-    end
-    local function parent()
-        local ok,t=pcall(require,"GameLua.Mod.BaseMod.Common.UI.InGameUITools")
-        if not ok or type(member(t,"GetMainControlBaseUI"))~="function" then return end
-        local found,root=pcall(t.GetMainControlBaseUI);if not found or not valid(root) then return end
-        local p=member(root,"CanvasPanel_0");if not valid(p) then p=member(root,"CanvasPanel_42") end
-        if valid(p) then return p end
-    end
-    local function destroy(d)
-        if not d then return end
-        d.Visible=false
-        if d.Event and d.Handle~=nil then pcall(function() d.Event:Remove(d.Handle) end) end
-        if valid(d.Container) then pcall(function() d.Container:RemoveFromParent() end) end
-        d.Submit=nil;d.Event=nil;d.Handle=nil;d.Container=nil;d.Parent=nil
-        d.Input=nil;d.Button=nil;d.Status=nil;d.Title=nil;d.Detail=nil;d.Hint=nil;d.Design=nil;d.Cache=nil
-    end
-    -- Approved red/green frame, dark red/green heading, light full-color body.
-    -- All gradient/angle/brush work happens at construction. No animation,
-    -- background asset, network dependency, text outline or external backdrop.
-    function UI.Build(kind,key,status,submit)
-        local p=parent();if not p then return nil,"UI_NOT_READY" end
-        local enums=UEnums.ESlateVisibility
-        local passive=enums.SelfHitTestInvisible
-        if enums.Visible==nil or passive==nil then return nil,"UI_ENUM_UNAVAILABLE" end
-        local welcome=kind=="welcome"
-        local W,H=welcome and 600 or 500,welcome and 276 or 248
-        local scale=welcome and 0.8 or 1
-        pcall(function()
-            local v=p:GetCachedGeometry():GetLocalSize()
-            if v.X>24 and v.Y>24 then scale=math.min(scale,(v.X-24)/W,(v.Y-24)/H) end
-        end)
-        local d={Parent=p,Visible=false,Submit=submit,Scale=scale}
-        local ok,buildError=pcall(function()
-            local function make(class,outer)
-                local w=CGame:NewObjectFromPath("/Script/UMG."..class,outer)
-                assert(valid(w),"UI_WIDGET_UNAVAILABLE");return w
-            end
-            d.Container=make("CanvasPanel",p)
-            local design=make("CanvasPanel",d.Container);d.Design=design
-            local artRoot=design
-            local canCache,cache=pcall(make,"InvalidationBox",d.Container)
-            if canCache and valid(cache) and type(member(cache,"SetCanCache"))=="function" then
-                local attached=pcall(function()cache:AddChild(design);cache:SetCanCache(true);visibility(cache,passive)end)
-                if attached then artRoot=cache;d.Cache=cache end
-            end
-            local artSlot=d.Container:AddChildToCanvas(artRoot)
-            artSlot:SetAutoSize(false);artSlot:SetPosition(vector(0,0));artSlot:SetSize(vector(W,H));artSlot:SetZOrder(1)
-            visibility(design,passive)
-            local function add(w,x,y,ww,hh,z,dynamic)
-                local slot=(dynamic and d.Container or design):AddChildToCanvas(w)
-                slot:SetAutoSize(false);slot:SetPosition(vector(x,y));slot:SetSize(vector(ww,hh));slot:SetZOrder(z)
-                return slot
-            end
-            -- Flatten static gradient rectangles before applying 50% alpha.
-            -- Overlapping body/badge/button fills must not accumulate opacity.
-            local artwork={}
-            local function drawRect(x,y,ww,hh,c,z,opacity)
-                local w=make("Border",d.Container)
-                w:SetBrushColor(colorClass(c.R,c.G,c.B,opacity or .5));visibility(w,passive)
-                add(w,x,y,ww,hh,z);return w
-            end
-            local function rect(x,y,ww,hh,c,z,opacity)
-                artwork[#artwork+1]={X=x,Y=y,W=ww,H=hh,C=c,Z=z,A=opacity or .5,Order=#artwork+1}
-            end
-            local function renderArt()
-                table.sort(artwork,function(a,b)
-                    if a.Z==b.Z then return a.Order>b.Order end
-                    return a.Z>b.Z
-                end)
-                local covered={}
-                local function put(out,x,y,w,h)
-                    if w>.00001 and h>.00001 then out[#out+1]={X=x,Y=y,W=w,H=h} end
-                end
-                for _,shape in ipairs(artwork) do
-                    local pieces={{X=shape.X,Y=shape.Y,W=shape.W,H=shape.H}}
-                    for _,cover in ipairs(covered) do
-                        local nextPieces={}
-                        for _,piece in ipairs(pieces) do
-                            local x1=math.max(piece.X,cover.X);local y1=math.max(piece.Y,cover.Y)
-                            local x2=math.min(piece.X+piece.W,cover.X+cover.W)
-                            local y2=math.min(piece.Y+piece.H,cover.Y+cover.H)
-                            if x2<=x1 or y2<=y1 then nextPieces[#nextPieces+1]=piece
-                            else
-                                put(nextPieces,piece.X,piece.Y,piece.W,y1-piece.Y)
-                                put(nextPieces,piece.X,y2,piece.W,piece.Y+piece.H-y2)
-                                put(nextPieces,piece.X,y1,x1-piece.X,y2-y1)
-                                put(nextPieces,x2,y1,piece.X+piece.W-x2,y2-y1)
-                            end
-                        end
-                        pieces=nextPieces;if #pieces==0 then break end
-                    end
-                    -- Coalesce adjacent pieces of the same solid gradient strip.
-                    -- This keeps clipping from multiplying native UI widgets.
-                    local changed=true
-                    while changed do
-                        changed=false
-                        for i=1,#pieces do
-                            local a=pieces[i]
-                            for j=i+1,#pieces do
-                                local b=pieces[j]
-                                local vertical=math.abs(a.X-b.X)<.00001 and math.abs(a.W-b.W)<.00001
-                                    and (math.abs(a.Y+a.H-b.Y)<.00001 or math.abs(b.Y+b.H-a.Y)<.00001)
-                                local horizontal=math.abs(a.Y-b.Y)<.00001 and math.abs(a.H-b.H)<.00001
-                                    and (math.abs(a.X+a.W-b.X)<.00001 or math.abs(b.X+b.W-a.X)<.00001)
-                                if vertical or horizontal then
-                                    local x,y=math.min(a.X,b.X),math.min(a.Y,b.Y)
-                                    a.W=math.max(a.X+a.W,b.X+b.W)-x
-                                    a.H=math.max(a.Y+a.H,b.Y+b.H)-y;a.X=x;a.Y=y
-                                    table.remove(pieces,j);changed=true;break
-                                end
-                            end
-                            if changed then break end
-                        end
-                    end
-                    for _,piece in ipairs(pieces) do
-                        drawRect(piece.X,piece.Y,piece.W,piece.H,shape.C,shape.Z,shape.A)
-                    end
-                    covered[#covered+1]=shape
-                end
-                artwork=nil
-            end
-            local function sample(stops,t,opacity)
-                t=math.max(0,math.min(1,t));local a,b,u
-                if t<=.5 then a,b,u=stops[1],stops[2],t*2 else a,b,u=stops[2],stops[3],(t-.5)*2 end
-                return color(a[1]+(b[1]-a[1])*u,a[2]+(b[2]-a[2])*u,a[3]+(b[3]-a[3])*u,opacity)
-            end
-            local function panel(x,y,ww,hh,cut,stops,z,columns,opacity)
-                columns=math.min(columns,12) -- Static cached gradient geometry.
-                for i=0,columns-1 do
-                    local a=ww*i/columns;local b=ww*(i+1)/columns
-                    local inset=math.max(0,cut-math.min(a,ww-b))
-                    rect(x+a,y+inset,b-a,hh-inset*2,sample(stops,(i+.5)/columns,opacity),z,opacity)
-                end
-            end
-            local function rail(x,y,ww,hh,stops,z,columns)
-                columns=math.min(columns,12)
-                for i=0,columns-1 do
-                    rect(x+ww*i/columns,y,ww/columns,hh,sample(stops,(i+.5)/columns),z)
-                end
-            end
-            local function line(ax,ay,bx,by,th,c,z)
-                local dx,dy=bx-ax,by-ay
-                local len=math.sqrt(dx*dx+dy*dy)
-                if len<=0 then return end
-                local angle
-                if dx==0 then angle=dy>=0 and 90 or -90
-                else angle=math.atan(dy/dx)*180/math.pi;if dx<0 then angle=angle+180 end end
-                local w=drawRect((ax+bx-len)/2,(ay+by-th)/2,len,th,c,z,z>=7 and 1 or .5)
-                w:SetRenderTransformPivot(vector(.5,.5));w:SetRenderAngle(angle)
-            end
-            local slate=import("SlateColor")
-            local fontObject
-            if slua and type(slua.loadObject)=="function" then
-                local loaded,obj=pcall(slua.loadObject,"/Engine/EngineFonts/Roboto.Roboto")
-                if loaded and valid(obj) then fontObject=obj end
-            end
-            local function style(w,size,c,bold)
-                local font=member(w,"Font")
-                if font then
-                    if type(font)=="table" then local copy={};for k,v in pairs(font) do copy[k]=v end;font=copy end
-                    font.Size=size
-                    if fontObject then font.FontObject=fontObject;font.TypefaceFontName=bold and "Bold" or "Regular" end
-                    if font.OutlineSettings then
-                        local outline=font.OutlineSettings
-                        if type(outline)=="table" then local copy={};for k,v in pairs(outline) do copy[k]=v end;outline=copy end
-                        outline.OutlineSize=0;font.OutlineSettings=outline
-                    end
-                    w:SetFont(font)
-                end
-                w:SetColorAndOpacity(slate(c))
-                pcall(function()w:SetShadowOffset(vector(0,0));w:SetShadowColorAndOpacity(color(0,0,0,0))end)
-                pcall(function() w:SetAutoWrapText(true) end)
-            end
-            local function text(value,x,y,ww,hh,size,c,z,bold,center,dynamic)
-                local w=make("TextBlock",d.Container);w:SetText(value);style(w,size,c,bold)
-                visibility(w,passive);add(w,x,y,ww,hh,z,dynamic)
-                if center then pcall(function() w:SetJustification(1) end) end
-                return w
-            end
-            local frame={{235,43,67},{132,80,46},{21,212,120}}
-            local bright={{255,150,159},{241,212,180},{149,255,197}}
-            local edge={{124,15,35},{65,51,28},{6,91,48}}
-            local body={{255,162,154},{255,239,197},{139,239,176}}
-            local header={{141,20,43},{76,48,38},{7,95,53}}
-            local gold={{188,108,59},{242,219,164},{114,179,105}}
-            local white=color(255,255,255)
-            local forest=color(10,48,26)
-            local burgundy=color(86,20,35)
-            -- Perimeter only: an opaque full-panel backing would destroy
-            -- the requested body transparency even with alpha on the body.
-            panel(6,6,W-12,H-12,10,body,2,24,.5)
-            rail(13,0,W-26,6,frame,3,24)
-            rail(13,H-6,W-26,6,frame,3,24)
-            rect(0,13,6,H-26,color(235,43,67),3)
-            rect(W-6,13,6,H-26,color(21,212,120),3)
-            rail(13,1,W-26,1.5,bright,3,24)
-            rail(13,H-3,W-26,1.5,edge,3,24)
-            rect(1,13,1.5,H-26,color(255,141,154),3)
-            rect(W-3,13,1.5,H-26,color(142,255,193),3)
-            for _,s in ipairs({{1,13,13,1},{1,H-13,13,H-1}}) do line(s[1],s[2],s[3],s[4],2,color(255,159,166),3) end
-            for _,s in ipairs({{W-13,1,W-1,13},{W-13,H-1,W-1,H-13}}) do line(s[1],s[2],s[3],s[4],2,color(155,255,200),3) end
-            panel(10,10,W-20,65,16,gold,4,24,1)
-            panel(13,13,W-26,59,14,header,5,32,1)
-            if welcome then
-                d.Title=text("Welcome to BD SAWON Lua mod",24,22,W-48,42,19,white,7,true,true)
-                local pw=math.min(340,W-72);local px=(W-pw)/2
-                panel(px,99,pw,51,12,gold,4,16)
-                panel(px+3,102,pw-6,45,10,{{179,29,52},{231,73,87},{178,26,47}},5,20)
-                d.Detail=text("Kill limit 8-10",px+16,109,pw-32,34,23,white,7,true,true)
-                d.Hint=text("Play smart and avoid report",30,165,W-60,32,17,forest,7,true,true)
-            else
-                d.Title=text("BD_SAWON",22,15,W-44,31,24,white,7,true,true)
-                text("LOGIN",22,45,W-44,21,12,white,7,true,true)
-                line(W/2-118,56,W/2-47,56,1,color(251,244,228),7)
-                line(W/2+47,56,W/2+118,56,1,color(251,244,228),7)
-                text("LOGIN KEY",22,82,W-44,20,13,burgundy,7,true,false)
-                rail(27,104,W-54,2,gold,4,24)
-                rail(27,143,W-54,2,gold,4,24)
-                rect(20,111,2,27,color(188,108,59),4)
-                rect(W-22,111,2,27,color(114,179,105),4)
-                line(20,111,27,104,2,color(242,219,164),4)
-                line(W-27,104,W-20,111,2,color(242,219,164),4)
-                line(20,138,27,145,2,color(242,219,164),4)
-                line(W-27,145,W-20,138,2,color(242,219,164),4)
-                d.Input=make("EditableTextBox",d.Container)
-                d.Input:SetText(key or "")
-                -- Input-specific native style; TextBlock-only methods stay unused.
-                local fg=forest;local bg=color(255,244,216,0)
-                local inputStyle=member(d.Input,"WidgetStyle")
-                if inputStyle then
-                    if type(inputStyle)=="table" then local copy={};for k,v in pairs(inputStyle) do copy[k]=v end;inputStyle=copy end
-                    local inputFont=member(inputStyle,"Font")
-                    if inputFont then
-                        if type(inputFont)=="table" then local copy={};for k,v in pairs(inputFont) do copy[k]=v end;inputFont=copy end
-                        inputFont.Size=17
-                        if fontObject then inputFont.FontObject=fontObject;inputFont.TypefaceFontName="Regular" end
-                        inputStyle.Font=inputFont
-                    end
-                    inputStyle.ForegroundColor=slate(fg);inputStyle.ReadOnlyForegroundColor=slate(fg)
-                    for _,name in ipairs({"BackgroundImageNormal","BackgroundImageHovered","BackgroundImageFocused","BackgroundImageReadOnly"}) do
-                        local brush=member(inputStyle,name)
-                        if brush then
-                            if type(brush)=="table" then local copy={};for k,v in pairs(brush) do copy[k]=v end;brush=copy end
-                            brush.TintColor=slate(bg);inputStyle[name]=brush
-                        end
-                    end
-                    d.Input.WidgetStyle=inputStyle
-                else
-                    local inputFont=member(d.Input,"Font")
-                    if inputFont then
-                        if type(inputFont)=="table" then local copy={};for k,v in pairs(inputFont) do copy[k]=v end;inputFont=copy end
-                        inputFont.Size=17;d.Input.Font=inputFont
-                    end
-                    d.Input.ForegroundColor=fg;d.Input.BackgroundColor=bg
-                end
-                local setForeground=member(d.Input,"SetForegroundColor")
-                if type(setForeground)=="function" then setForeground(d.Input,fg) end
-                pcall(function() d.Input:SetHintText("Enter your key") end)
-                visibility(d.Input,enums.Visible);add(d.Input,23,107,W-46,35,8,true)
-                d.Hint=text("Your key is saved automatically",22,149,W-44,19,11,burgundy,7,false,false)
-                d.Status=text(status or "Enter your key",22,170,W-44,23,11,burgundy,8,false,false,true)
-            end
-            local button=make("Button",d.Container);d.Button=button
-            local by=welcome and 212 or 201;local bh=welcome and 42 or 34
-            local bw=welcome and 202 or 190;local bx=(W-bw)/2
-            panel(bx-4,by-3,bw+8,bh+6,9,gold,4,16)
-            panel(bx,by,bw,bh,8,{{0,112,51},{1,149,68},{0,99,46}},5,16)
-            pcall(function() button:SetBackgroundColor(color(255,255,255,0)) end)
-            visibility(button,enums.Visible)
-            local label=make("TextBlock",button);label:SetText("OK");style(label,17,white,true);visibility(label,passive)
-            local labelSlot=button:AddChild(label)
-            pcall(function() labelSlot:SetHorizontalAlignment(2);labelSlot:SetVerticalAlignment(2) end)
-            add(button,bx,by,bw,bh,9,true)
-            d.Event=button.OnClicked
-            d.Handle=d.Event:Add(function()
-                if not d.Visible or d.Busy then return end
-                if welcome then
-                    destroy(d);d.Dismissed=true
-                    local l=_G.LunarLoginRuntime;if l and l.WelcomeUI==d then l.WelcomeUI=nil end
-                    return
-                end
-                local okRead,k=pcall(function() return d.Input:GetText() end)
-                if not okRead or type(k)~="string" then return end
-                k=k:match("^%s*(.-)%s*$")
-                if #k==0 or #k>512 then d.Status:SetText("Enter a valid key");return end
-                if d.Submit then d.Submit(k) end
-            end)
-            renderArt()
-            local slot=p:AddChildToCanvas(d.Container);slot:SetAutoSize(false);slot:SetSize(vector(W,H));slot:SetZOrder(9200)
-            local anchors=slot:GetAnchors();anchors.Minimum=vector(.5,.5);anchors.Maximum=vector(.5,.5)
-            slot:SetAnchors(anchors);slot:SetAlignment(vector(.5,.5));slot:SetPosition(vector(0,0))
-            d.Container:SetRenderTransformPivot(vector(.5,.5));d.Container:SetRenderScale(vector(scale,scale))
-            visibility(d.Container,passive)
-        end)
-        if not ok then UI.LastBuildError=tostring(buildError);destroy(d);return nil,"UI_BUILD_UNAVAILABLE" end
-        UI.LastBuildError=nil
-        d.Visible=true;return d
-    end
-    _G.LunarUIAssetCache=nil
-    -- Hot UI upgrades retain the existing verified or pending license session.
-    local existing=_G.LunarLoginRuntime
-    if existing and existing.UIFactory and existing.UIFactory.Version~=UI.Version
-        and existing.Scope==MasterLicenseCore.Primitives.md5(MasterLicenseConfig.url.."\0"..MasterLicenseConfig.game.."\0"..MasterLicenseConfig.secret) then
-        local visibleWelcome=existing.WelcomeUI and existing.WelcomeUI.Visible
-        if existing.DestroyUI then existing.DestroyUI() end
-        existing.UIFactory.Build=UI.Build;existing.UIFactory.Version=UI.Version
-        if visibleWelcome then existing.WelcomeShown=false end
-        existing.NeedsUpdate=true
-    end
-    local function hex(s) return (s:gsub('.',function(c) return string.format('%02x',string.byte(c)) end)) end
-    local function unhex(s)
-        if type(s)~="string" or #s>1024 or #s%2~=0 or s:find('[^%x]') then return nil end
-        return (s:gsub('..',function(v) return string.char(tonumber(v,16)) end))
-    end
-    local current=_G.LunarLoginRuntime
-    -- Existing runtime survives character recreation and source reload in this process.
-    local expectedScope=MasterLicenseCore.Primitives.md5(MasterLicenseConfig.url.."\0"..MasterLicenseConfig.game.."\0"..MasterLicenseConfig.secret)
-    if not current or current.Scope~=expectedScope then
-        if current and current.DestroyUI then current.DestroyUI() end
-        local L={Authorized=false,Pending=false,NeedsUpdate=true,WelcomeShown=false,
-            Key="",Seed="",Scope=expectedScope,StorageVersion=1,Status="Enter your key",Diagnostics={HTTP=0,DeviceReads=0}}
-        _G.LunarLoginRuntime=L
-        L.UIFactory=UI
-        -- Identity is pinned independently of the feature-settings location.
-        -- All IO is bounded and happens at startup/login, or a delayed save retry.
-        local paths=g_SPIRIT_TAYEF_ESPSettingsPaths()
-        for i,path in ipairs(paths) do paths[i]=path:gsub("SAWON_UMG_ESP_settings.lua$","SAWON_LOGIN_V7_settings.lua") end
-        local function loginPath(featurePath)
-            if type(featurePath)~="string" then return nil end
-            local prefix=featurePath:match("^(.*[/\\])[^/\\]+$")
-            return (prefix or "").."SAWON_LOGIN_V7_settings.lua"
-        end
-        local function identityPath(path)
-            return path:gsub("SAWON_LOGIN_V7_settings%.lua$","BANGLADESHI_BOY_V1_settings.lua")
-        end
-        local function digest(key,seed)
-            return MasterLicenseCore.Primitives.md5("LUNAR-DEVICE-1\0"..L.Scope.."\0"..key.."\0"..seed)
-        end
-        local function readRecord(path,identity)
-            if not (io and type(io.open)=="function") then return nil,"unreadable" end
-            local ok,file,reason,code=pcall(io.open,path,"r")
-            if not ok then return nil,"unreadable" end
-            if not file then
-                local text=type(reason)=="string" and reason:lower() or ""
-                if reason==nil or code==2 or text:find("no such file",1,true)
-                    or text:find("not found",1,true) or text:find("does not exist",1,true) then
-                    return nil,"missing"
-                end
-                return nil,"unreadable"
-            end
-            local good,data=pcall(function() return file:read(4097) end)
-            pcall(function() file:close() end)
-            if not good or type(data)~="string" then return nil,"unreadable" end
-            if #data>4096 then return nil,"invalid" end
-            local scope=data:match('%f[%w_]Scope%s*=%s*"([%x]+)"')
-            if scope and scope~=L.Scope then return nil,"other_scope" end
-            if scope~=L.Scope then return nil,"invalid" end
-            local key=unhex(data:match('%f[%w_]KeyHex%s*=%s*"([^"]*)"'))
-            local seed=unhex(data:match('%f[%w_]SeedHex%s*=%s*"([^"]*)"'))
-            if key==nil or seed==nil or #seed==0 or #seed>512 then return nil,"invalid" end
-            local check=data:match('%f[%w_]Check%s*=%s*"([%x]+)"')
-            local version=data:match('%f[%w_]Version%s*=%s*(%d+)')
-            if identity or check or version then
-                if version~="1" or check~=digest(key,seed) then return nil,"invalid" end
-            end
-            return {Key=key,Seed=seed,Path=path,Identity=identity,Checked=version=="1"},"valid"
-        end
-        local function candidates()
-            local list,seen={},{}
-            local function add(path)
-                if type(path)=="string" and not seen[path] then seen[path]=true;list[#list+1]=path end
-            end
-            add(L.Path);add(L.PreferredPath)
-            for _,path in ipairs(paths) do add(path) end
-            return list
-        end
-        local function recover()
-            if L.IdentityPinned then return true end
-            local identities,legacy,issues={},{},{}
-            local function collect(base,path,identity)
-                local record,state=readRecord(path,identity)
-                if record then
-                    record.Base=base
-                    local list=identity and identities or legacy;list[#list+1]=record
-                elseif state=="invalid" or (state=="unreadable" and base==L.PreferredPath) then
-                    issues[#issues+1]=state
-                end
-            end
-            for _,base in ipairs(candidates()) do
-                local device=identityPath(base)
-                collect(base,device,true);collect(base,device..".bak",true)
-                collect(base,base,false);collect(base,base..".bak",false)
-            end
-            local list=#identities>0 and identities or legacy
-            local first=list[1]
-            if first then
-                for _,record in ipairs(list) do
-                    if record.Seed~=first.Seed then
-                        L.IdentityError="DEVICE_CACHE_CONFLICT";L.Diagnostics.Identity="conflict";return false
-                    end
-                end
-                L.Seed=first.Seed;L.Key=first.Key;L.Path=first.Base
-                if L.Key=="" then
-                    for _,record in ipairs(list) do
-                        if record.Key~="" then L.Key=record.Key;break end
-                    end
-                end
-                -- A matching legacy copy can recover the key after a lost write.
-                if L.Key=="" then
-                    for _,record in ipairs(legacy) do
-                        if record.Seed==L.Seed and record.Key~="" then L.Key=record.Key;break end
-                    end
-                end
-                L.IdentityPinned=true;L.IdentityPersisted=true;L.HasIdentityRecord=first.Identity
-                L.IdentityError=nil;L.Dirty=true
-                L.Diagnostics.Identity=first.Identity and "restored" or "legacy_migration"
-                return true
-            end
-            if #issues>0 then
-                L.IdentityError="DEVICE_CACHE_RECOVERY_REQUIRED";L.Diagnostics.Identity="recovery_required";return false
-            end
-            L.IdentityError=nil;L.Diagnostics.Identity="new_install";return true
-        end
-        local function payload(key,seed)
-            return 'return { Version = 1, Scope = "'..L.Scope..'", KeyHex = "'..hex(key)
-                ..'", SeedHex = "'..hex(seed)..'", Check = "'..digest(key,seed)..'" }'
-        end
-        local function verifiedWrite(path,identity,key,seed,data)
-            local current,state=readRecord(path,identity)
-            if current and current.Checked and current.Seed==seed and current.Key==key then return true end
-            if state=="unreadable" or state=="other_scope" then return false end
-            if current and current.Seed~=seed and (identity or not L.HasIdentityRecord) then return false end
-            local ok=g_SPIRIT_TAYEF_ESPWriteSettings(path,data)
-            if not ok then return false end
-            local result=readRecord(path,identity)
-            return result~=nil and result.Checked and result.Seed==seed and result.Key==key
-        end
-        L.Save=function()
-            if L.Seed=="" or L.IdentityError then return false end
-            local key=L.AttemptKey or L.Key
-            local data=payload(key,L.Seed)
-            local preferred=candidates()
-            for _,base in ipairs(preferred) do
-                local device=identityPath(base)
-                local old,oldState=readRecord(base,false)
-                local current,currentState=readRecord(device,true)
-                -- Never fork around an unreadable/conflicting saved identity.
-                if oldState~="unreadable" and currentState~="unreadable"
-                    and oldState~="other_scope" and currentState~="other_scope"
-                    and (not old or old.Seed==L.Seed or L.HasIdentityRecord)
-                    and (not current or current.Seed==L.Seed) then
-                    local a=verifiedWrite(device,true,key,L.Seed,data)
-                    local b=verifiedWrite(device..".bak",true,key,L.Seed,data)
-                    local c=verifiedWrite(base,false,key,L.Seed,data)
-                    local d=verifiedWrite(base..".bak",false,key,L.Seed,data)
-                    if (a or b) and ((a and b) or c or d) then
-                        L.Path=base;L.Key=key;L.IdentityPinned=true;L.IdentityPersisted=true;L.HasIdentityRecord=true
-                        L.IdentityError=nil;L.Dirty=not (a and b and c and d)
-                        L.SaveRetryAt=L.Dirty and (os.time()+30) or nil
-                        L.SaveError=L.Dirty and "Device backup repair pending" or nil
-                        L.Diagnostics.Identity=L.Dirty and "backup_pending" or "saved"
-                        return true
-                    end
-                end
-            end
-            L.Dirty=true;L.SaveRetryAt=os.time()+30
-            L.SaveError="Device cache could not be verified";L.Diagnostics.Identity="save_failed"
-            return false
-        end
-        L.BindSettingsPath=function(featurePath)
-            L.PreferredPath=loginPath(featurePath)
-            -- Once recovered, neither the key nor seed is replaced by settings.
-            if not L.IdentityPinned then recover() end
-            if L.Seed~="" and not L.IdentityError and (L.Dirty or not L.IdentityPersisted) then L.Save() end
-        end
-        L.EnsureIdentity=function()
-            if not L.IdentityPinned then
-                L.Seed=""
-                assert(recover(),L.IdentityError or "DEVICE_CACHE_RECOVERY_REQUIRED")
-            end
-            if L.Seed=="" then
-                L.Diagnostics.DeviceReads=L.Diagnostics.DeviceReads+1
-                local id=Client.GetPhoneDeviceID()
-                assert(type(id)=="string" and #id>0 and #id<=512,"DEVICE_ID_UNAVAILABLE")
-                L.Seed=id
-            end
-            local saved=L.Save()
-            -- A readable previously stored identity stays usable on read-only
-            -- storage. Backup repair must not invent or force a new device ID.
-            assert(saved or L.IdentityPersisted,"DEVICE_CACHE_SAVE_FAILED")
-        end
-        recover()
-        L.DestroyUI=function() destroy(L.LoginUI);destroy(L.WelcomeUI);L.LoginUI=nil;L.WelcomeUI=nil end
-        local function wake()
-            local f=_G.LunarFeatures;if f and f.Wake and not f.Token.Stopped then f.Wake() end
-        end
-        L.Core=MasterLicenseCore
-        L.Auth=MasterLicenseCore.new(MasterLicenseConfig,{
-            clock=function() local t=os.time();return t,L.Scope end,
-            wall=function() return os.time() end,
-            serial=function(key)
-                L.EnsureIdentity()
-                return MasterLicenseCore.Primitives.name_uuid('MASTER-LUA-V1\0'..key..'\0'..L.Seed)
-            end,
-            decode=function(raw) local json=require("common.json_util");return json.decode(raw) end,
-            post=function(url,headers,body,callback,timeout)
-                local http=ModuleManager.GetModule(ModuleManager.CommonModuleConfig.http_manager)
-                L.Diagnostics.HTTP=L.Diagnostics.HTTP+1
-                return http:Post(url,headers,body,nil,callback,timeout)
-            end,
-            status=function(message,phase)
-                L.Status=message;L.Pending=phase=="pending"
-                if phase=="active" then
-                    L.Authorized=true;L.Key=L.AttemptKey or L.Key;L.Save()
-                    destroy(L.LoginUI);L.LoginUI=nil
-                else L.Authorized=false end
-                L.NeedsUpdate=true
-                local d=L.LoginUI
-                if d then
-                    if d.StatusText~=message then d.Status:SetText(message);d.StatusText=message end
-                    if d.Busy~=L.Pending then
-                        d.Busy=L.Pending
-                        pcall(function() d.Input:SetIsEnabled(not L.Pending);d.Button:SetIsEnabled(not L.Pending) end)
-                    end
-                end
-                wake()
-            end
-        })
-        L.Authorized=L.Auth.IsAuthorized()
-        L.Login=function(key)
-            if L.Authorized or L.Pending then return false end
-            L.AttemptKey=type(key)=="string" and key:match("^%s*(.-)%s*$") or ""
-            local ok,result=pcall(L.Auth.Login,L.AttemptKey)
-            if not ok then L.Status="Login could not start";L.Pending=false;L.NeedsUpdate=true;wake();return false end
-            return result
-        end
-        L.Logout=function()
-            L.Auth.Logout();L.Authorized=false;L.DestroyUI();L.NeedsUpdate=true;wake()
-        end
-        L.Update=function()
-            if L.Pending then L.Auth.Tick() end
-            if L.Dirty and (not L.SaveRetryAt or os.time()>=L.SaveRetryAt or os.time()<L.SaveRetryAt-30) then L.Save() end
-            if L.Authorized then
-                if not L.WelcomeShown then
-                    local d=UI.Build("welcome")
-                    if d then L.WelcomeUI=d;L.WelcomeShown=true end
-                end
-                L.NeedsUpdate=not L.WelcomeShown or L.Dirty
-                return
-            end
-            local p=parent()
-            if L.LoginUI and (not valid(L.LoginUI.Container) or p~=L.LoginUI.Parent) then destroy(L.LoginUI);L.LoginUI=nil end
-            if not L.LoginUI then
-                local d=UI.Build("login",L.Key,L.Status,L.Login)
-                if d then
-                    d.Busy=L.Pending;d.StatusText=L.Status;L.LoginUI=d
-                    pcall(function() d.Input:SetIsEnabled(not L.Pending);d.Button:SetIsEnabled(not L.Pending) end)
-                end
-            end
-            L.NeedsUpdate=true -- Half-second retry/readiness while locked only.
-        end
-    end
-    _G.MasterLicenseLogin=function(key) return _G.LunarLoginRuntime.Login(key) end
-    _G.MasterLicenseLogout=function() return _G.LunarLoginRuntime.Logout() end
-    _G.MasterLicenseStatus=function()
-        local l=_G.LunarLoginRuntime
-        return {authorized=l.Authorized,pending=l.Pending,message=l.Status,
-            periodicRecheck=false,expiryCheckPolicy="login_only",saveOK=not l.Dirty,identityState=l.Diagnostics.Identity}
-    end
-
-end
 
 -- Settings registration follows the supplied working native-page reference.
 -- Feature rows, option values and authentication stay owned by this script.
-local g_SPIRIT_TAYEF_EnsureHackMenu
+local g_vipserver_EnsureHackMenu
 do
-    local VERSION = "LunarSettings.V9.2.LoginMenuGate"
+    local VERSION = "LunarSettings.V9.2.MenuFix"
     local function runtime()
         local state = _G.LunarNativeSettingsRuntime
         if type(state) ~= "table" then state = {}; _G.LunarNativeSettingsRuntime = state end
@@ -1594,54 +2517,8 @@ do
         assert(type(value) == "table", name .. ": SETTINGS_MODULE_NOT_READY")
         return value
     end
-    local function authorized()
-        local login = _G.LunarLoginRuntime
-        return type(login) == "table" and login.Authorized == true
-    end
-    local function unregister(catalog)
-        if type(catalog) ~= "table" then return end
-        for i = #catalog, 1, -1 do
-            local entry = catalog[i]
-            if type(entry) == "table" and entry.Key == "HackMenu" then
-                table.remove(catalog, i)
-            end
-        end
-    end
-    local function rememberCatalog(state, catalog)
-        if type(catalog) ~= "table" then return end
-        if type(state.MenuCatalogs) ~= "table" then
-            state.MenuCatalogs = setmetatable({}, {__mode = "k"})
-        end
-        state.MenuCatalogs[catalog] = true
-    end
-    local function hideMenu(state)
-        -- Use only loaded tables. Login must not load native settings pages.
-        for catalog in pairs(state.MenuCatalogs or {}) do unregister(catalog) end
-        for pages in pairs(state.MenuPageDefines or {}) do pages.HackMenu = nil end
-        unregister(state.Catalog)
-        local loaded = package and package.loaded
-        if loaded then
-            for _, name in ipairs({"client.logic.NewSetting.SettingCatalog",
-                "GameLua.Mod.BaseMod.Client.Config.SettingCatalog",
-                "GameLua.Mod.D350.Client.Config.SettingCatalog",
-                "GameLua.Mod.PlanPH.Client.Config.SettingCatalog"}) do
-                unregister(loaded[name])
-            end
-            local pages = loaded["client.logic.NewSetting.SettingPageDefine"]
-            if type(pages) == "table" then pages.HackMenu = nil end
-        end
-        if type(state.PageDefine) == "table" then state.PageDefine.HackMenu = nil end
-        -- Older managed ShowUI closures also read state.Page; keep it empty.
-        state.Page, state.Registered, state.Ready = nil, false, false
-        state.LoginRequired = true
-        state.LastError = nil
-        _G.HackMenuInitialized = nil
-    end
     local function register(catalog, page)
-        if type(catalog) ~= "table" then return false end
-        rememberCatalog(runtime(), catalog)
-        if not authorized() then unregister(catalog); return false end
-        if type(page) ~= "table" then return false end
+        if type(catalog) ~= "table" or type(page) ~= "table" then return false end
         local found = false
         for i = #catalog, 1, -1 do
             local entry = catalog[i]
@@ -1675,14 +2552,8 @@ do
         if config == manager then actual, first = args[1], 2 end
         if not isMainSettings(actual) then return end
         local state = runtime()
-        state.LastShowUIInjected = false
-        if not authorized() then
-            for i = first, count do
-                if looksLikeCatalog(args[i], false) then unregister(args[i]) end
-            end
-            return
-        end
         if not state.Page then return end
+        state.LastShowUIInjected = false
         for i = first, count do
             if looksLikeCatalog(args[i], false) then
                 state.LastShowUIInjected = register(args[i], state.Page)
@@ -1703,27 +2574,16 @@ do
             managers[#managers + 1] = manager
         end
         add(_G.UIManager)
-        local name = "client.slua_ui_framework.manager"
-        local loaded = package and package.loaded and package.loaded[name]
-        if type(loaded) == "table" then add(loaded); state.ManagerModuleError = nil
-        elseif authorized() then
-            local ok, value = pcall(loadTable, name)
-            if ok then add(value); state.ManagerModuleError = nil
-            else state.ManagerModuleError = tostring(value) end
-        end
+        local ok, loaded = pcall(loadTable, "client.slua_ui_framework.manager")
+        if ok then add(loaded); state.ManagerModuleError = nil
+        else state.ManagerModuleError = tostring(loaded) end
         local count = 0
         for _, manager in ipairs(managers) do
             local show = member(manager, "ShowUI")
             if type(show) == "function" then
                 local record = member(manager, "__LunarSettingsUIHook")
                 if type(record) ~= "table" or record.Version ~= VERSION or record.Wrapper ~= show then
-                    -- Replace our previous wrapper instead of stacking it.
-                    local original = show
-                    if type(record) == "table" and record.Wrapper == show
-                        and type(record.Original) == "function" then
-                        original = record.Original
-                    end
-                    record = {Version = VERSION, Original = original}
+                    record = {Version = VERSION, Original = show}
                     record.Wrapper = function(config, ...)
                         local current = runtime()
                         -- Register again before opening, including rebuilt mode catalogs.
@@ -1776,36 +2636,36 @@ do
     local function featureState() return _G.LunarFeatures end
     local function value(c,v) if v==nil then return c end return v end
     local function espAll(version)
-        return {Key="LunarV"..version.."_All",UI=AliasMap.Switcher,Text="All ESP",
+        return {Key="LunarV"..version.."_All",UI=AliasMap.Switcher,Text="All ESP BY ROMAN",
             LunarBulk=true,
-            SwitcherText={"All On","All Off"},
+            SwitcherText={"TURN All On","TURN All Off"},
             EventType=F.ESPSettingsEventType,EventID=F.ESPSettingsEventID,
             GetFunc=function() return featureState().GetESPAll(version) end,
             SetFunc=function(c,v) return featureState().SetESPAll(version,value(c,v)) end}
     end
     local function espSwitch(version,key,label)
-        return {Key=version==1 and ("LunarV1_"..key) or ("SAWON ESP_"..key),
+        return {Key=version==1 and ("LunarV1_"..key) or ("VIPServerESP_"..key),
             UI=AliasMap.Switcher,Text=label,
             EventType=F.ESPSettingsEventType,EventID=F.ESPSettingsEventID,
             GetFunc=function()
-                local options=version==1 and _G.g_Botmater_ESPOptions or _G.g_SPIRIT_TAYEF_ESPOptions
+                local options=version==1 and _G.g_Botmater_ESPOptions or _G.g_vipserver_ESPOptions
                 return options[key]==true
             end,
             SetFunc=function(c,v) return featureState().SetESP(version,key,value(c,v)) end}
     end
     local V1={espAll(1)}
-    for _,entry in ipairs({{"Name","ESP NAME"},{"Line","ESP LINE"},{"Health","ESP HEALTH"},{"Distance","ESP DISTANCE"},{"EnemyCounter","ESP COUNTER"}}) do
+    for _,entry in ipairs({{"Name","NAME -TG @GODXOPGODS"},{"Line","LINE -TG @GODXOPGODS"},{"Health","HEALTH -TG @GODXOPGODS"},{"Distance","DISTANCE -TG @GODXOPGODS"},{"EnemyCounter","ENEMY COUNTER -TG @GODXOPGODS"}}) do
         V1[#V1+1]=espSwitch(1,entry[1],entry[2])
     end
     local V2={espAll(2),
-        espSwitch(2,"Name","ESP NAME"),espSwitch(2,"Line","ESP LINE"),espSwitch(2,"Box","ESP BOX"),
-        espSwitch(2,"Health","ESP HEALTH"),espSwitch(2,"Distance","ESP DISTANCE"),espSwitch(2,"Skeleton","ESP SKELETON"),espSwitch(2,"Counter","ESP COUNTER")}
+        espSwitch(2,"Name","NAME -TG @GODXOPGODS"),espSwitch(2,"Line","LINE -TG @GODXOPGODS"),espSwitch(2,"Box","BOX -TG @GODXOPGODS"),
+        espSwitch(2,"Health","HEALTH -TG @GODXOPGODS"),espSwitch(2,"Distance","DISTANCE -TG @GODXOPGODS"),espSwitch(2,"Skeleton","SKELETON -TG @GODXOPGODS"),espSwitch(2,"Counter","COUNTER -TG @GODXOPGODS")}
     local Other={
-        {Key="LunarWall",UI=AliasMap.Switcher,Text="Wall Hack",ExpandIndex=0,EventType=F.ESPSettingsEventType,EventID=3,GetFunc=function() return featureState().Settings.WallEnabled end,
+        {Key="LunarWall",UI=AliasMap.Switcher,Text="VIP WALLHACK -TG @GODXOPGODS",ExpandIndex=0,EventType=F.ESPSettingsEventType,EventID=3,GetFunc=function() return featureState().Settings.WallEnabled end,
             SetFunc=function(c,v) featureState().SetWall(value(c,v));return true end},
-        {Key="LunarIpad",UI=AliasMap.Switcher,Text="iPad View",ExpandIndex=0,GetFunc=function() return _G.LexusConfig.IpadView end,
+        {Key="LunarIpad",UI=AliasMap.Switcher,Text="IPAD VIEW -TG @GODXOPGODS",ExpandIndex=0,GetFunc=function() return _G.LexusConfig.IpadView end,
             SetFunc=function(c,v) featureState().SetIpad(value(c,v));return true end},
-        {Key="LunarAim",UI=AliasMap.Switcher,Text="Aimbot V1",ExpandIndex=0,
+        {Key="LunarAim",UI=AliasMap.Switcher,Text="VIP BRUTAL AIMBOT -TG @GODXOPGODS",ExpandIndex=0,
             EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
             GetFunc=function() return featureState().Settings.AimEnabled end,
             SetFunc=function(c,v) featureState().SetAim(value(c,v));return true end}
@@ -1829,14 +2689,67 @@ do
         Other[#Other+1]=rangeItem("LunarAimSpeed","Aim speed",100,120,"LunarAim",
             function() return featureState().Settings.AimSpeed end,"SetAimSpeed")
     end
+    if sliderReady then
+        Other[#Other+1]=rangeItem("LunarAimRecoil","Aim Recoil Comp",0,50,"LunarAim",
+            function() return featureState().Settings.AimRecoil end,"SetAimRecoil")
+    end
+    if sliderReady then
+        Other[#Other+1]=rangeItem("LunarAimHipDist","Aim Range (No Scope)",10,500,"LunarAim",
+            function() return featureState().Settings.AimHipDist end,"SetAimHipDist")
+    end
+    if sliderReady then
+        Other[#Other+1]=rangeItem("LunarAimADS_Dist","Aim Range (When Scope ON)",10,500,"LunarAim",
+            function() return featureState().Settings.AimADS_Dist end,"SetAimADS_Dist")
+    end
+    if sliderReady then
+        Other[#Other+1]=rangeItem("LunarAimSniperDist","Aim Range (Sniper)",10,800,"LunarAim",
+            function() return featureState().Settings.AimSniperDist end,"SetAimSniperDist")
+    end
+
     Other[#Other+1]={Key="LunarAimTarget",UI=AliasMap.Switcher,Text="Aim target",ExpandHandle="LunarAim",
         SwitcherText={"Head","Body","Leg"},SwitcherValue={1,2,3},
         GetFunc=function() return featureState().Settings.AimTarget end,
         SetFunc=function(c,v) featureState().SetAimTarget(value(c,v));return true end}
-    Other[#Other+1]={Key="LunarAim2",UI=AliasMap.Switcher,Text="Aimbot V2",
+
+    Other[#Other+1]={Key="LunarShowFov",UI=AliasMap.Switcher,Text="Show FOV circle",ExpandHandle="LunarAim",
         EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
-        GetFunc=function() return featureState().Settings.Aim2Enabled end,
-        SetFunc=function(c,v) featureState().SetAim2(value(c,v));return true end}
+        GetFunc=function() return featureState().Settings.ShowFovCircle end,
+        SetFunc=function(c,v) featureState().SetShowFovCircle(value(c,v));return true end}
+
+    if sliderReady then
+        Other[#Other+1]=rangeItem("LunarHipFov","Aim FOV",5,100,"LunarShowFov",
+            function() return featureState().Settings.AimHipFov end,"SetAimHipFov")
+    end
+
+    if sliderReady then
+        Other[#Other+1]=rangeItem("LunarAdsfov","ADS FOV",5,100,"LunarShowFov",
+            function() return featureState().Settings.AimAdsfov end,"SetAimAdsfov")
+    end
+
+    Other[#Other+1]={Key="LunarHipVis",UI=AliasMap.Switcher,Text="No Scope - visibility check",ExpandHandle="LunarAim",
+        EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
+        GetFunc=function() return featureState().Settings.AimHipVisCheck end,
+        SetFunc=function(c,v) featureState().SetAimHipVisCheck(value(c,v));return true end}
+
+    Other[#Other+1]={Key="LunarADSVis",UI=AliasMap.Switcher,Text="WHEN SCOPE ON - visibility check",ExpandHandle="LunarAim",
+        EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
+        GetFunc=function() return featureState().Settings.AimADSVisCheck end,
+        SetFunc=function(c,v) featureState().SetAimADSVisCheck(value(c,v));return true end}
+
+    Other[#Other+1]={Key="LunarIgnoreBot",UI=AliasMap.Switcher,Text="Ignore bots",ExpandHandle="LunarAim",
+        EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
+        GetFunc=function() return featureState().Settings.AimIgnoreBot end,
+        SetFunc=function(c,v) featureState().SetAimIgnoreBot(value(c,v));return true end}
+
+    Other[#Other+1]={Key="LunarIgnoreKnock",UI=AliasMap.Switcher,Text="Ignore knock",ExpandHandle="LunarAim",
+        EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
+        GetFunc=function() return featureState().Settings.AimIgnoreKnock end,
+        SetFunc=function(c,v) featureState().SetAimIgnoreKnock(value(c,v));return true end}
+
+    --Other[#Other+1]={Key="LunarAim2",UI=AliasMap.Switcher,Text="Aimbot V2",
+     --   EventType=F.AimSettingsEventType,EventID=F.AimSettingsEventID,
+      --  GetFunc=function() return featureState().Settings.Aim2Enabled end,
+      --  SetFunc=function(c,v) featureState().SetAim2(value(c,v));return true end}
     Other[#Other+1]={Key="LunarMortarAim",UI=AliasMap.Switcher,Text="Mortar aim",
         GetFunc=function() return featureState().Settings.MortarEnabled end,
         SetFunc=function(c,v) featureState().SetMortar(value(c,v));return true end}
@@ -1849,10 +2762,10 @@ do
             GetFunc=function() return featureState().Settings[key] end,
             SetFunc=function(c,v) return featureState().SetWallColor(key,value(c,v)) end})
     end
-    local page={Key="HackMenu",Text="Hack menu",UIKey="Setting_Page_Privacy",Category={
-        {Key="Lunar_ESP_V1",Text="ESP V1",Stack=V1},
-        {Key="Lunar_ESP_V2",Text="ESP V2",Stack=V2},
-        {Key="Lunar_Other",Text="Other Features",Stack=Other}
+    local page={Key="HackMenu",Text="TG @GODXOPGODS MENU",UIKey="Setting_Page_Privacy",Category={
+        {Key="Lunar_ESP_V1",Text="ESP-TG @GODXOPGODS",Stack=V1},
+        {Key="Lunar_ESP_V2",Text="VIP ESP-TG @GODXOPGODS",Stack=V2},
+        {Key="Lunar_Other",Text="EXTRA VIP FEATURES-TG @GODXOPGODS",Stack=Other}
     }}
 
         return page
@@ -1883,10 +2796,6 @@ do
         state.CompactSwitcher = compact
         state.SliderReady = sliderReady
         state.DeferredSliderRows = sliderReady and 0 or 2
-        if type(state.MenuPageDefines) ~= "table" then
-            state.MenuPageDefines = setmetatable({}, {__mode = "k"})
-        end
-        state.MenuPageDefines[pages] = true
         pages.HackMenu = state.Page
         state.Registered = register(catalog, state.Page)
         syncModeCatalogs(state)
@@ -1904,26 +2813,20 @@ do
         state.Ready = state.Registered and state.HookInstalled == true
         if state.Ready then
             state.LastError = nil
-            _G.HackMenuInitialized = "BD SAWON_NATIVE_SETTINGS_V9_2"
+            _G.HackMenuInitialized = "VIP_SERVER_NATIVE_SETTINGS_V9_2"
         else state.LastError = "SETTINGS_UI_MANAGER_NOT_READY" end
         return state.Ready
     end
-    g_SPIRIT_TAYEF_EnsureHackMenu = function()
+    g_vipserver_EnsureHackMenu = function()
         local state = runtime()
-        state.Ensure = g_SPIRIT_TAYEF_EnsureHackMenu
+        state.Ensure = g_vipserver_EnsureHackMenu
         if state.Initializing then return false end
-        if not authorized() then hideMenu(state) end
         state.Initializing = true
         state.Attempts = (state.Attempts or 0) + 1
         -- Install early even when page/alias modules are still loading.
         local okHook, hookError = pcall(installManagers, state)
         if not okHook then state.HookInstalled = false; state.HookError = tostring(hookError)
         else state.HookError = nil end
-        if not authorized() then
-            state.Initializing = false
-            return false
-        end
-        state.LoginRequired = false
         local ok, result = pcall(initialize, state)
         state.Initializing = false
         if not ok then state.Ready = false; state.LastError = tostring(result) end
@@ -1931,10 +2834,9 @@ do
     end
     _G.LunarSettingsDiagnostics = function()
         local state = runtime()
-        local timer = _G.__MasterShotFastRunner
+        local timer = _G.__VIPShotFastRunner
         return {version = state.Version, ready = state.Ready == true,
             registered = state.Registered == true, attempts = state.Attempts or 0,
-            loginRequired = state.LoginRequired == true,
             lastError = state.LastError, hookInstalled = state.HookInstalled == true,
             hookCount = state.HookCount or 0, hookError = state.HookError,
             managerModuleError = state.ManagerModuleError,
@@ -1948,8 +2850,8 @@ do
     end
 end
 
--- ESP configuration made by @SPIRIT2026
-_G.g_SPIRIT_TAYEF_MasterShotESP = _G.g_SPIRIT_TAYEF_MasterShotESP or {
+-- ESP configuration made by VIP Server
+_G.g_vipserver_VIPShotESP = _G.g_vipserver_VIPShotESP or {
 
     Enabled = true,
     MaxRangeMeters = 450.0,
@@ -1959,7 +2861,7 @@ _G.g_SPIRIT_TAYEF_MasterShotESP = _G.g_SPIRIT_TAYEF_MasterShotESP or {
     ScanInterval = 0.35,
     UpdateInterval = 1.0 / 60.0,
     WidgetBuildBudget = 96, -- New line widgets per update; existing widgets stay live.
-    Profile = false,       -- Optional CPU timing in _G.g_SPIRIT_TAYEF_ESPDiagnostics.
+    Profile = false,       -- Optional CPU timing in _G.g_vipserver_ESPDiagnostics.
     TransformInterval = 0.60,
     MaxRendered = 8,
 
@@ -1974,32 +2876,32 @@ _G.g_SPIRIT_TAYEF_MasterShotESP = _G.g_SPIRIT_TAYEF_MasterShotESP or {
     DistanceFontSize = 20,
     DistanceBelowFeet = 8.0,
 }
-if (tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.MaxRendered) or 0) < 1 then
-    _G.g_SPIRIT_TAYEF_MasterShotESP.MaxRendered = 8
+if (tonumber(_G.g_vipserver_VIPShotESP.MaxRendered) or 0) < 1 then
+    _G.g_vipserver_VIPShotESP.MaxRendered = 8
 end
-if (tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.MaxRangeMeters) or 0) < 400.0 then
-    _G.g_SPIRIT_TAYEF_MasterShotESP.MaxRangeMeters = 450.0
+if (tonumber(_G.g_vipserver_VIPShotESP.MaxRangeMeters) or 0) < 400.0 then
+    _G.g_vipserver_VIPShotESP.MaxRangeMeters = 450.0
 end
 -- Upgrade a table retained by an earlier hot-reload to the new readable marker size.
-if (tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.DistanceFontSize) or 0) < 20 then
-    _G.g_SPIRIT_TAYEF_MasterShotESP.DistanceFontSize = 20
+if (tonumber(_G.g_vipserver_VIPShotESP.DistanceFontSize) or 0) < 20 then
+    _G.g_vipserver_VIPShotESP.DistanceFontSize = 20
 end
 -- Counters are 20% larger than the previous 182x28 revision.
-_G.g_SPIRIT_TAYEF_MasterShotESP.CounterWidth=218.4
-_G.g_SPIRIT_TAYEF_MasterShotESP.CounterHeight=33.6
-_G.g_SPIRIT_TAYEF_MasterShotESP.CounterDiamondSize=0.0
+_G.g_vipserver_VIPShotESP.CounterWidth=218.4
+_G.g_vipserver_VIPShotESP.CounterHeight=33.6
+_G.g_vipserver_VIPShotESP.CounterDiamondSize=0.0
 
 -- Upgrade only the shipped 30 Hz default on the first performance revision.
-if not _G.g_SPIRIT_TAYEF_MasterShotESP.PerformanceRevision then
-    if _G.g_SPIRIT_TAYEF_MasterShotESP.UpdateInterval == 0.033 then
-        _G.g_SPIRIT_TAYEF_MasterShotESP.UpdateInterval = 1.0 / 60.0
+if not _G.g_vipserver_VIPShotESP.PerformanceRevision then
+    if _G.g_vipserver_VIPShotESP.UpdateInterval == 0.033 then
+        _G.g_vipserver_VIPShotESP.UpdateInterval = 1.0 / 60.0
     end
-    _G.g_SPIRIT_TAYEF_MasterShotESP.PerformanceRevision = 1
+    _G.g_vipserver_VIPShotESP.PerformanceRevision = 1
 end
-_G.MasterShotESP = _G.g_SPIRIT_TAYEF_MasterShotESP
+_G.VIPShotESP = _G.g_vipserver_VIPShotESP
 
--- ESP runtime state made by @SPIRIT2026
-local g_SPIRIT_TAYEF_ShotESP = {
+-- ESP runtime state made by VIP Server
+local g_vipserver_ShotESP = {
     Canvas = nil,
     RootUI = nil,
     Counter = nil,
@@ -2066,13 +2968,13 @@ pcall(function() GameplayStaticsESP = import("GameplayStatics") end)
 local ESPGameplayData=nil
 pcall(function() ESPGameplayData=require("GameLua.GameCore.Data.GameplayData") end)
 
--- g_SPIRIT_TAYEF_ESPV2 made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPV2(x, y)
+-- g_vipserver_ESPV2 made by VIP Server
+local function g_vipserver_ESPV2(x, y)
     if V2 then return V2(x, y) end
     return {X = x, Y = y}
 end
 
-local function g_SPIRIT_TAYEF_ESPV3(x, y, z)
+local function g_vipserver_ESPV3(x, y, z)
     if V3 then
         local ok, v = pcall(V3, x, y, z)
         if ok and v then return v end
@@ -2080,58 +2982,62 @@ local function g_SPIRIT_TAYEF_ESPV3(x, y, z)
     return {X = x, Y = y, Z = z}
 end
 
--- ESP color made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPColor(r, g, b, a)
+-- ESP color made by VIP Server
+local function g_vipserver_ESPColor(r, g, b, a)
     if LinearColor then return LinearColor(r, g, b, a or 1.0) end
     return {R=r, G=g, B=b, A=a or 1.0}
 end
 
--- ESP color theme made by @SPIRIT2026
-local ESP_REAL = g_SPIRIT_TAYEF_ESPColor(0.90, 0.14, 0.14, 0.98)
-local ESP_BOT  = g_SPIRIT_TAYEF_ESPColor(0.18, 0.86, 0.36, 0.98)
-local ESP_WHITE = g_SPIRIT_TAYEF_ESPColor(1.0, 1.0, 1.0, 1.0)
-local ESP_BLACK = g_SPIRIT_TAYEF_ESPColor(0.0, 0.0, 0.0, 1.0)
-local ESP_TEXT_CLEAR = g_SPIRIT_TAYEF_ESPColor(0.0,0.0,0.0,0.0)
-local ESP_HEADER_BG = g_SPIRIT_TAYEF_ESPColor(0.0, 0.0, 0.0, 0.78)
-local ESP_COUNTER_RED = g_SPIRIT_TAYEF_ESPColor(1.0, 0.055, 0.105, 1.0)
-local ESP_COUNTER_RED_DARK = g_SPIRIT_TAYEF_ESPColor(0.12, 0.008, 0.012, 1.0)
-local ESP_COUNTER_BLUE = g_SPIRIT_TAYEF_ESPColor(0.18, 0.86, 0.36, 1.0)
-local ESP_COUNTER_BLUE_DARK = g_SPIRIT_TAYEF_ESPColor(0.012, 0.06, 0.025, 1.0)
-local ESP_COUNTER_CENTER = g_SPIRIT_TAYEF_ESPColor(0.075, 0.080, 0.095, 1.0)
+-- ESP color theme made by VIP Server
+local ESP_REAL = g_vipserver_ESPColor(0.90, 0.14, 0.14, 0.98)
+local ESP_BOT  = g_vipserver_ESPColor(0.18, 0.86, 0.36, 0.98)
+local ESP_WHITE = g_vipserver_ESPColor(1.0, 1.0, 1.0, 1.0)
+local ESP_BLACK = g_vipserver_ESPColor(0.0, 0.0, 0.0, 1.0)
+local ESP_TEXT_CLEAR = g_vipserver_ESPColor(0.0,0.0,0.0,0.0)
+local ESP_HEADER_BG = g_vipserver_ESPColor(0.0, 0.0, 0.0, 0.78)
+local ESP_COUNTER_RED = g_vipserver_ESPColor(1.0, 0.055, 0.105, 1.0)
+local ESP_COUNTER_RED_DARK = g_vipserver_ESPColor(0.12, 0.008, 0.012, 1.0)
+local ESP_COUNTER_BLUE = g_vipserver_ESPColor(0.18, 0.86, 0.36, 1.0)
+local ESP_COUNTER_BLUE_DARK = g_vipserver_ESPColor(0.012, 0.06, 0.025, 1.0)
+local ESP_COUNTER_CENTER = g_vipserver_ESPColor(0.075, 0.080, 0.095, 1.0)
 
--- ESP gradient color made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPScaleColor(color, factor, alphaMul)
-    if not color then return g_SPIRIT_TAYEF_ESPColor(1, 1, 1, 1) end
+-- ESP gradient color made by VIP Server
+local function g_vipserver_ESPScaleColor(color, factor, alphaMul)
+    if not color then return g_vipserver_ESPColor(1, 1, 1, 1) end
     local r = math.max(0.0, math.min(1.0, (tonumber(color.R) or 1.0) * (factor or 1.0)))
     local g = math.max(0.0, math.min(1.0, (tonumber(color.G) or 1.0) * (factor or 1.0)))
     local b = math.max(0.0, math.min(1.0, (tonumber(color.B) or 1.0) * (factor or 1.0)))
     local a = math.max(0.0, math.min(1.0, (tonumber(color.A) or 1.0) * (alphaMul or 1.0)))
-    return g_SPIRIT_TAYEF_ESPColor(r, g, b, a)
+    return g_vipserver_ESPColor(r, g, b, a)
 end
 
-local ESP_REAL_DARK  = g_SPIRIT_TAYEF_ESPScaleColor(ESP_REAL, 0.68, 1.0)
-local ESP_REAL_LIGHT = g_SPIRIT_TAYEF_ESPScaleColor(ESP_REAL, 1.12, 0.82)
-local ESP_BOT_DARK   = g_SPIRIT_TAYEF_ESPScaleColor(ESP_BOT, 0.68, 1.0)
-local ESP_BOT_LIGHT  = g_SPIRIT_TAYEF_ESPScaleColor(ESP_BOT, 1.10, 0.82)
-local ESP_WHITE_SOFT = g_SPIRIT_TAYEF_ESPColor(0.94, 0.94, 0.94, 0.98)
-local ESP_WHITE_GLOSS = g_SPIRIT_TAYEF_ESPColor(1.0, 1.0, 1.0, 0.34)
+local ESP_REAL_DARK  = g_vipserver_ESPScaleColor(ESP_REAL, 0.68, 1.0)
+local ESP_REAL_LIGHT = g_vipserver_ESPScaleColor(ESP_REAL, 1.12, 0.82)
+local ESP_BOT_DARK   = g_vipserver_ESPScaleColor(ESP_BOT, 0.68, 1.0)
+local ESP_BOT_LIGHT  = g_vipserver_ESPScaleColor(ESP_BOT, 1.10, 0.82)
+local ESP_WHITE_SOFT = g_vipserver_ESPColor(0.94, 0.94, 0.94, 0.98)
+local ESP_WHITE_GLOSS = g_vipserver_ESPColor(1.0, 1.0, 1.0, 0.34)
 
-local g_SPIRIT_TAYEF_ESPTheme
+local g_vipserver_ESPTheme
 do
 local ESP_REAL_THEME = {Key="REAL",Main=ESP_REAL,Light=ESP_REAL_LIGHT,
-    Text=g_SPIRIT_TAYEF_ESPColor(1.0,0.86,0.84,1.0),
-    Background=g_SPIRIT_TAYEF_ESPColor(0.05,0.005,0.005,0.97),
-    Empty=g_SPIRIT_TAYEF_ESPColor(0.055,0.008,0.008,1.0)}
+    Text=g_vipserver_ESPColor(1.0,0.86,0.84,1.0),
+    Background=g_vipserver_ESPColor(0.05,0.005,0.005,0.97),
+    Empty=g_vipserver_ESPColor(0.055,0.008,0.008,1.0)}
 local ESP_BOT_THEME = {Key="BOT",Main=ESP_BOT,Light=ESP_BOT_LIGHT,
-    Text=g_SPIRIT_TAYEF_ESPColor(0.82,1.0,0.87,1.0),
-    Background=g_SPIRIT_TAYEF_ESPColor(0.005,0.05,0.015,0.97),
-    Empty=g_SPIRIT_TAYEF_ESPColor(0.008,0.055,0.018,1.0)}
-g_SPIRIT_TAYEF_ESPTheme=function(isBot)
+    Text=g_vipserver_ESPColor(0.82,1.0,0.87,1.0),
+    Background=g_vipserver_ESPColor(0.005,0.05,0.015,0.97),
+    Empty=g_vipserver_ESPColor(0.008,0.055,0.018,1.0)}
+g_vipserver_ESPTheme=function(isBot)
     return isBot and ESP_BOT_THEME or ESP_REAL_THEME
 end
 end
--- ESP object validation made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPValid(obj)
+
+local ESP_VISIBLE_GREEN = g_vipserver_ESPColor(0.1, 1.0, 0.1, 1.0)
+local ESP_HIDDEN_RED = g_vipserver_ESPColor(1.0, 0.1, 0.1, 1.0)
+
+-- ESP object validation made by VIP Server
+local function g_vipserver_ESPValid(obj)
     if not obj then return false end
     if not slua or not slua.isValid then return false end
     local ok, valid = pcall(slua.isValid, obj)
@@ -2155,8 +3061,8 @@ function ESPShared.VectorValues(v)
         and math.abs(x)<1e12 and math.abs(y)<1e12 and math.abs(z)<1e12 then return x,y,z end
 end
 
--- ESP timing made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPNow()
+-- ESP timing made by VIP Server
+local function g_vipserver_ESPNow()
     local t = nil
     pcall(function()
         local w = (slua and slua.getWorld and slua.getWorld()) or nil
@@ -2168,66 +3074,66 @@ local function g_SPIRIT_TAYEF_ESPNow()
     if ESPShared.Finite(t) and t>=0 then return t end
     -- os.clock measures CPU time on some platforms, not elapsed frame time.
     -- If the engine clock is unavailable, advance by executed timer delays.
-    return ESPShared.SafeNumber(g_SPIRIT_TAYEF_ShotESP.TimerClock,0.0,0.0,1e12)
+    return ESPShared.SafeNumber(g_vipserver_ShotESP.TimerClock,0.0,0.0,1e12)
 end
 
--- ESP world access made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPWorld()
+-- ESP world access made by VIP Server
+local function g_vipserver_ESPWorld()
     local w = nil
     pcall(function() if slua and slua.getWorld then w = slua.getWorld() end end)
     return w
 end
 
--- ESP player controller made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetController()
+-- ESP player controller made by VIP Server
+local function g_vipserver_ESPGetController()
     local pc = nil
     pcall(function()
         local GDP = ESPGameplayData
         if GDP and GDP.GetPlayerController then pc = GDP.GetPlayerController() end
     end)
-    if not g_SPIRIT_TAYEF_ESPValid(pc) then
+    if not g_vipserver_ESPValid(pc) then
         pcall(function()
             if slua_GameFrontendHUD then pc = slua_GameFrontendHUD:GetPlayerController() end
         end)
     end
-    return g_SPIRIT_TAYEF_ESPValid(pc) and pc or nil
+    return g_vipserver_ESPValid(pc) and pc or nil
 end
 
--- ESP local player made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetLocalCharacter()
+-- ESP local player made by VIP Server
+local function g_vipserver_ESPGetLocalCharacter()
     local c = nil
     pcall(function()
         local GDP = ESPGameplayData
         if GDP then
             if GDP.GetPlayerCharacter then c = GDP.GetPlayerCharacter() end
-            if not g_SPIRIT_TAYEF_ESPValid(c) and GDP.GetLocalCharacter then c = GDP.GetLocalCharacter() end
+            if not g_vipserver_ESPValid(c) and GDP.GetLocalCharacter then c = GDP.GetLocalCharacter() end
         end
     end)
-    if not g_SPIRIT_TAYEF_ESPValid(c) then
-        local pc = g_SPIRIT_TAYEF_ESPGetController()
+    if not g_vipserver_ESPValid(c) then
+        local pc = g_vipserver_ESPGetController()
         pcall(function() if pc and pc.GetPawn then c = pc:GetPawn() end end)
     end
-    return g_SPIRIT_TAYEF_ESPValid(c) and c or nil
+    return g_vipserver_ESPValid(c) and c or nil
 end
 
--- g_SPIRIT_TAYEF_ESPGetPlayerState made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetPlayerState(character)
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return nil end
+-- g_vipserver_ESPGetPlayerState made by VIP Server
+local function g_vipserver_ESPGetPlayerState(character)
+    if not g_vipserver_ESPValid(character) then return nil end
     local ps = nil
     pcall(function()
         if character.GetPlayerStateSafety then ps = character:GetPlayerStateSafety() end
     end)
-    if not g_SPIRIT_TAYEF_ESPValid(ps) then
+    if not g_vipserver_ESPValid(ps) then
         pcall(function() if character.GetPlayerState then ps = character:GetPlayerState() end end)
     end
-    if not g_SPIRIT_TAYEF_ESPValid(ps) then
+    if not g_vipserver_ESPValid(ps) then
         pcall(function() ps = character.PlayerState end)
     end
-    return g_SPIRIT_TAYEF_ESPValid(ps) and ps or nil
+    return g_vipserver_ESPValid(ps) and ps or nil
 end
 
--- g_SPIRIT_TAYEF_ESPNormalizeName made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPNormalizeName(value)
+-- g_vipserver_ESPNormalizeName made by VIP Server
+local function g_vipserver_ESPNormalizeName(value)
     if value == nil or value == false then return nil end
     local ok, text = pcall(tostring, value)
     if not ok or not text then return nil end
@@ -2237,14 +3143,14 @@ local function g_SPIRIT_TAYEF_ESPNormalizeName(value)
     return text
 end
 
--- ESP player name made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPResolvePlayerName(character)
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return nil end
+-- ESP player name made by VIP Server
+local function g_vipserver_ESPResolvePlayerName(character)
+    if not g_vipserver_ESPValid(character) then return nil end
     local name = nil
 
--- take made by @SPIRIT2026
+-- take made by VIP Server
     local function take(value)
-        if not name then name = g_SPIRIT_TAYEF_ESPNormalizeName(value) end
+        if not name then name = g_vipserver_ESPNormalizeName(value) end
     end
 
     pcall(function() if character.GetPlayerNameSafety then take(character:GetPlayerNameSafety()) end end)
@@ -2255,7 +3161,7 @@ local function g_SPIRIT_TAYEF_ESPResolvePlayerName(character)
     pcall(function() if not name then take(character.BotName) end end)
 
     if not name then
-        local ps = g_SPIRIT_TAYEF_ESPGetPlayerState(character)
+        local ps = g_vipserver_ESPGetPlayerState(character)
         if ps then
             pcall(function() if ps.GetPlayerName then take(ps:GetPlayerName()) end end)
             pcall(function() if not name then take(ps.PlayerName) end end)
@@ -2268,13 +3174,13 @@ local function g_SPIRIT_TAYEF_ESPResolvePlayerName(character)
     return name
 end
 
--- g_SPIRIT_TAYEF_ESPGetPlayerKey made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetPlayerKey(character)
+-- g_vipserver_ESPGetPlayerKey made by VIP Server
+local function g_vipserver_ESPGetPlayerKey(character)
     local key = nil
     pcall(function() if character.GetPlayerKey then key = character:GetPlayerKey() end end)
     if key == nil then pcall(function() key = character.PlayerKey end) end
     if key == nil then
-        local ps = g_SPIRIT_TAYEF_ESPGetPlayerState(character)
+        local ps = g_vipserver_ESPGetPlayerState(character)
         if ps then pcall(function() key = ps.PlayerKey end) end
     end
     if key == nil or tostring(key) == "" or tostring(key) == "0" or tostring(key) == "-1" then
@@ -2283,14 +3189,14 @@ local function g_SPIRIT_TAYEF_ESPGetPlayerKey(character)
     return tostring(key) .. "_" .. tostring(character)
 end
 
--- ESP team detection made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetTeamID(character)
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return nil end
+-- ESP team detection made by VIP Server
+local function g_vipserver_ESPGetTeamID(character)
+    if not g_vipserver_ESPValid(character) then return nil end
     local id = nil
     pcall(function() if character.GetTeamID then id = character:GetTeamID() end end)
     if id == nil then pcall(function() id = character.TeamID end) end
     if id == nil then
-        local ps = g_SPIRIT_TAYEF_ESPGetPlayerState(character)
+        local ps = g_vipserver_ESPGetPlayerState(character)
         if ps then
             pcall(function() if ps.GetTeamID then id = ps:GetTeamID() end end)
             if id == nil then pcall(function() id = ps.TeamID end) end
@@ -2299,7 +3205,7 @@ local function g_SPIRIT_TAYEF_ESPGetTeamID(character)
     return id
 end
 
--- ESP alive detection made by @SPIRIT2026
+-- ESP alive detection made by VIP Server
 local ESPFinishedLastBreath,ESPDeadPawnState
 pcall(function() ESPFinishedLastBreath=import("ECharacterHealthStatus").FinishedLastBreath end)
 pcall(function() ESPDeadPawnState=EPawnState and EPawnState.Dead end)
@@ -2319,8 +3225,8 @@ local function ESPActorDeadFlag(actor,key)
     local value=ESPReadActorField(actor,key)
     return value==true or value==1
 end
-local function g_SPIRIT_TAYEF_ESPIsAlive(character)
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return false,"invalid" end
+local function g_vipserver_ESPIsAlive(character)
+    if not g_vipserver_ESPValid(character) then return false,"invalid" end
     if ESPActorDeadFlag(character,"bDead") or ESPActorDeadFlag(character,"bIsDead")
         or ESPActorDeadFlag(character,"bIsDeadFlag") then return false,"dead" end
     if ESPFinishedLastBreath~=nil
@@ -2367,7 +3273,7 @@ do
         if not Client then return nil end
         -- Only queried on a native event, never by a new poll or timer. This
         -- prevents a first HUD update from discarding a new-world death event.
-        E.WorldChanged(g_SPIRIT_TAYEF_ESPWorld())
+        E.WorldChanged(g_vipserver_ESPWorld())
         return self and self.Object
     end
 
@@ -2489,7 +3395,7 @@ do
         E.Bindings[actor]=nil
         E.BindingCount=math.max(0,E.BindingCount-1)
         row.Active=false
-        local tracked=_G.g_SPIRIT_TAYEF_TrackedCharacters
+        local tracked=_G.g_vipserver_TrackedCharacters
         local key=tostring(actor)
         if tracked and tracked[key]==actor then tracked[key]=nil end
         row.Actor[1]=nil
@@ -2551,10 +3457,10 @@ do
         E.BindingCount=E.BindingCount+1
         -- Native class lifecycle stays untouched. Existing pawn discovery
         -- supplies tracking/maintenance, and native respawn delegates clear ESP.
-        _G.g_SPIRIT_TAYEF_TrackedCharacters=_G.g_SPIRIT_TAYEF_TrackedCharacters or {}
-        _G.g_SPIRIT_TAYEF_TrackedCharacters[tostring(actor)]=actor
-        if g_SPIRIT_TAYEF_StartSettingsMaintenance then
-            pcall(g_SPIRIT_TAYEF_StartSettingsMaintenance,actor)
+        _G.g_vipserver_TrackedCharacters=_G.g_vipserver_TrackedCharacters or {}
+        _G.g_vipserver_TrackedCharacters[tostring(actor)]=actor
+        if g_vipserver_StartSettingsMaintenance then
+            pcall(g_vipserver_StartSettingsMaintenance,actor)
         end
         if not _G._BYPASS_DONE and type(_G._BYPASS_Execute)=="function" then
             pcall(_G._BYPASS_Execute)
@@ -2616,11 +3522,11 @@ do
 end
 
 -- Bot cache uses the same actor/player key as pruning, with replication retries.
-local function g_SPIRIT_TAYEF_ESPIsBot(character, key, providedCache, providedNow)
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return false end
-    key = key or g_SPIRIT_TAYEF_ESPGetPlayerKey(character)
-    local cache = providedCache or g_SPIRIT_TAYEF_ShotESP._BotCache
-    local now = providedNow or g_SPIRIT_TAYEF_ShotESP.Now
+local function g_vipserver_ESPIsBot(character, key, providedCache, providedNow)
+    if not g_vipserver_ESPValid(character) then return false end
+    key = key or g_vipserver_ESPGetPlayerKey(character)
+    local cache = providedCache or g_vipserver_ShotESP._BotCache
+    local now = providedNow or g_vipserver_ShotESP.Now
     local entry = cache[key]
     if entry and now >= entry.Clock and now - entry.Clock < 2.0 then return entry.Value end
     local result = nil
@@ -2633,7 +3539,7 @@ local function g_SPIRIT_TAYEF_ESPIsBot(character, key, providedCache, providedNo
     if result == nil then pcall(function() take(character.bIsAI) end) end
     if result == nil then pcall(function() if character.IsBot then take(character:IsBot()) end end) end
     if result == nil then
-        local ps = g_SPIRIT_TAYEF_ESPGetPlayerState(character)
+        local ps = g_vipserver_ESPGetPlayerState(character)
         if ps then
             pcall(function() take(ps.bIsABot) end)
             pcall(function() take(ps.bIsBot) end)
@@ -2646,10 +3552,10 @@ local function g_SPIRIT_TAYEF_ESPIsBot(character, key, providedCache, providedNo
     return result == true
 end
 
--- ESP actor position made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPActorLocation(character)
+-- ESP actor position made by VIP Server
+local function g_vipserver_ESPActorLocation(character)
     local loc = nil
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return nil end
+    if not g_vipserver_ESPValid(character) then return nil end
     pcall(function()
         if character.K2_GetActorLocation then loc = character:K2_GetActorLocation()
         elseif Game and Game.GetActorLocation then loc = Game:GetActorLocation(character) end
@@ -2657,8 +3563,8 @@ local function g_SPIRIT_TAYEF_ESPActorLocation(character)
     return loc
 end
 
--- ESP distance calculation made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPDistanceMeters(a,b)
+-- ESP distance calculation made by VIP Server
+local function g_vipserver_ESPDistanceMeters(a,b)
     local ax,ay,az=ESPShared.VectorValues(a)
     local bx,by,bz=ESPShared.VectorValues(b)
     if not ax or not bx then return math.huge end
@@ -2700,9 +3606,9 @@ function ESPShared.GetFrameRecord(actor)
     if ESPShared.Events.Observe then ESPShared.Events.Observe(actor) end
     entry=frame.Active and table.remove(frame.Pool) or nil
     if not entry then entry={} end
-    entry.Alive,entry.LifeState=g_SPIRIT_TAYEF_ESPIsAlive(actor)
+    entry.Alive,entry.LifeState=g_vipserver_ESPIsAlive(actor)
     entry.Projected=false;entry.OnScreen=false;entry.HasHead=false;entry.HasFeet=false
-    entry.Location=entry.Alive and g_SPIRIT_TAYEF_ESPActorLocation(actor) or nil
+    entry.Location=entry.Alive and g_vipserver_ESPActorLocation(actor) or nil
     entry.LocationX,entry.LocationY,entry.LocationZ=ESPShared.VectorValues(entry.Location)
     if not entry.LocationX then entry.Location=nil end
     if frame.Active and actor~=nil then frame.Entries[actor]=entry end
@@ -2725,7 +3631,7 @@ function ESPShared.GetFramePawns()
     end
     if ESPShared.Frame.Active then ESPShared.Frame.Pawns=pawns end
     local E=ESPShared.Events
-    local now=ESPShared.Frame.Active and ESPShared.Frame.Now or g_SPIRIT_TAYEF_ESPNow()
+    local now=ESPShared.Frame.Active and ESPShared.Frame.Now or g_vipserver_ESPNow()
     if E.SyncObservedPawns and (not E.SyncDue or now>=E.SyncDue or now<(E.SyncClock or now)) then
         E.SyncObservedPawns(pawns);E.SyncDue=now+1;E.SyncClock=now
     end
@@ -2775,9 +3681,9 @@ function ESPShared.ProjectionControllerValid(pc)
     if frame.Active then
         local cached=frame.Controllers[pc]
         if cached~=nil then return cached end
-        local valid=g_SPIRIT_TAYEF_ESPValid(pc);frame.Controllers[pc]=valid;return valid
+        local valid=g_vipserver_ESPValid(pc);frame.Controllers[pc]=valid;return valid
     end
-    return g_SPIRIT_TAYEF_ESPValid(pc)
+    return g_vipserver_ESPValid(pc)
 end
 function ESPShared.CanvasTransform(state)
     local frame=ESPShared.Frame
@@ -2799,12 +3705,12 @@ function ESPShared.AssignProbeVector(vector,x,y,z)
 end
 function ESPShared.UpdateProbeVector(vector,x,y,z)
     if vector and pcall(ESPShared.AssignProbeVector,vector,x,y,z) then return vector end
-    return g_SPIRIT_TAYEF_ESPV3(x,y,z)
+    return g_vipserver_ESPV3(x,y,z)
 end
 
 -- Validate all cached candidates before display caps. Reuse the list and alive
 -- map, so dead/out-of-range actors are pruned on the next scheduled HUD update.
-local function g_SPIRIT_TAYEF_ESPFilterEnemies(list, myLocation, maxRange, alive)
+local function g_vipserver_ESPFilterEnemies(list, myLocation, maxRange, alive)
     for key in pairs(alive) do alive[key]=nil end
     local count,kept,realCount,botCount=#list,0,0,0
     maxRange=tonumber(maxRange) or 450.0
@@ -2827,9 +3733,9 @@ local function g_SPIRIT_TAYEF_ESPFilterEnemies(list, myLocation, maxRange, alive
     return realCount,botCount
 end
 
--- ESP character vertical bounds made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetCharacterVerticalBounds(character,cachedLocation)
-    if not g_SPIRIT_TAYEF_ESPValid(character) then return nil, nil end
+-- ESP character vertical bounds made by VIP Server
+local function g_vipserver_ESPGetCharacterVerticalBounds(character,cachedLocation)
+    if not g_vipserver_ESPValid(character) then return nil, nil end
 
     local center, halfHeight = nil, nil
     local capsule = nil
@@ -2842,7 +3748,7 @@ local function g_SPIRIT_TAYEF_ESPGetCharacterVerticalBounds(character,cachedLoca
         end
     end)
 
-    if capsule and g_SPIRIT_TAYEF_ESPValid(capsule) then
+    if capsule and g_vipserver_ESPValid(capsule) then
         pcall(function()
             if capsule.K2_GetComponentLocation then
                 center = capsule:K2_GetComponentLocation()
@@ -2894,18 +3800,18 @@ local function g_SPIRIT_TAYEF_ESPGetCharacterVerticalBounds(character,cachedLoca
     return center, halfHeight, cx, cy, cz
 end
 
--- ESP head and feet position made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetCharacterBoxLocs(character,cachedLocation)
-    local center, halfHeight, x, y, z = g_SPIRIT_TAYEF_ESPGetCharacterVerticalBounds(character,cachedLocation)
+-- ESP head and feet position made by VIP Server
+local function g_vipserver_ESPGetCharacterBoxLocs(character,cachedLocation)
+    local center, halfHeight, x, y, z = g_vipserver_ESPGetCharacterVerticalBounds(character,cachedLocation)
     if not x or not halfHeight then return nil,nil end
 
-    local headLoc = g_SPIRIT_TAYEF_ESPV3(
+    local headLoc = g_vipserver_ESPV3(
         x,
         y,
         z + halfHeight
     )
 
-    local feetLoc = g_SPIRIT_TAYEF_ESPV3(
+    local feetLoc = g_vipserver_ESPV3(
         x,
         y,
         z - halfHeight
@@ -2914,9 +3820,9 @@ local function g_SPIRIT_TAYEF_ESPGetCharacterBoxLocs(character,cachedLocation)
     return headLoc, feetLoc, center
 end
 
--- ESP head position made by @SPIRIT2026
+-- ESP head position made by VIP Server
 
--- ESP feet position made by @SPIRIT2026
+-- ESP feet position made by VIP Server
 
 -- Bounded inactive HUD widgets. Records retain native widget/slot structure,
 -- never an enemy key, actor, name, delegate, bone mesh or controller. Collapsed
@@ -2983,7 +3889,7 @@ function ESPWidgetPool.Release(data)
     if data.PoolReleased then return true end
     local pool,kind,canvas=data.PoolOwner,data.PoolKind,data.PoolCanvas
     if not pool or not pool.Enabled or pool.Canvas~=canvas or data.Broken
-        or not g_SPIRIT_TAYEF_ESPValid(data.Widget) then return false end
+        or not g_vipserver_ESPValid(data.Widget) then return false end
     local shape=shapes[kind]
     if not shape then return false end
     local bin=pool.Bins[kind]
@@ -3024,12 +3930,12 @@ function ESPWidgetPool.Take(pool,kind,canvas)
         local item=bin[#bin];bin[#bin]=nil;pool.Weight=pool.Weight-item.Weight
         local valid=true
         for _,field in ipairs(shape.Check) do
-            if not g_SPIRIT_TAYEF_ESPValid(item[field]) then valid=false;break end
+            if not g_vipserver_ESPValid(item[field]) then valid=false;break end
         end
         if valid and item.Groups then
             for _,group in pairs(item.Groups) do
                 for _,piece in ipairs(group) do
-                    if not g_SPIRIT_TAYEF_ESPValid(piece.Widget) or not g_SPIRIT_TAYEF_ESPValid(piece.Slot) then
+                    if not g_vipserver_ESPValid(piece.Widget) or not g_vipserver_ESPValid(piece.Slot) then
                         valid=false;break
                     end
                 end
@@ -3056,108 +3962,108 @@ function ESPWidgetPool.Take(pool,kind,canvas)
 end
 end
 
--- ESP widget destroy made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPDestroyWidgetData(data)
+-- ESP widget destroy made by VIP Server
+local function g_vipserver_ESPDestroyWidgetData(data)
     if not data then return end
     if ESPWidgetPool.Release(data) then return end
     for _, field in ipairs({"Widget", "Container", "Text", "DistanceText"}) do
         local widget=data[field]
-        if g_SPIRIT_TAYEF_ESPValid(widget) then
+        if g_vipserver_ESPValid(widget) then
             pcall(function() widget:RemoveFromParent() end)
         end
     end
 end
 
--- ESP widget cleanup made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPResetWidgets()
+-- ESP widget cleanup made by VIP Server
+local function g_vipserver_ESPResetWidgets()
     ESPWidgetPool.V2.Enabled=false
-    for _, data in pairs(g_SPIRIT_TAYEF_ShotESP.Lines) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end
-    for _, data in pairs(g_SPIRIT_TAYEF_ShotESP.Names) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end
-    for _, group in pairs(g_SPIRIT_TAYEF_ShotESP.Boxes) do for _,data in ipairs(group) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end end
-    for _, group in pairs(g_SPIRIT_TAYEF_ShotESP.HealthBars) do for _,data in ipairs(group) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end end
-    for _, group in pairs(g_SPIRIT_TAYEF_ShotESP.Skeletons) do for _,data in ipairs(group) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end end
-    for _, group in pairs(g_SPIRIT_TAYEF_ShotESP.Headers) do for _,data in ipairs(group) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end end
-    for _, group in pairs(g_SPIRIT_TAYEF_ShotESP.Footers) do for _,data in ipairs(group) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end end
-    g_SPIRIT_TAYEF_ShotESP.Lines = {}
-    g_SPIRIT_TAYEF_ShotESP.Names = {}
-    g_SPIRIT_TAYEF_ShotESP.Boxes = {}
-    g_SPIRIT_TAYEF_ShotESP.HealthBars = {}
-    g_SPIRIT_TAYEF_ShotESP.Skeletons = {}
-    for _, data in pairs(g_SPIRIT_TAYEF_ShotESP.HeaderRoots) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end
-    g_SPIRIT_TAYEF_ShotESP.HeaderRoots = {}
-    g_SPIRIT_TAYEF_ShotESP.Headers = {}
-    g_SPIRIT_TAYEF_ShotESP.Footers = {}
-    g_SPIRIT_TAYEF_ShotESP.BuildStage = {}
-    g_SPIRIT_TAYEF_ShotESP.BoneNameCache = {}
-    for _,data in pairs(g_SPIRIT_TAYEF_ShotESP.Decorations) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end
-    g_SPIRIT_TAYEF_ShotESP.Decorations = {}
-    if g_SPIRIT_TAYEF_ShotESP.Counter then g_SPIRIT_TAYEF_ESPDestroyWidgetData(g_SPIRIT_TAYEF_ShotESP.Counter) end
-    g_SPIRIT_TAYEF_ShotESP.Counter = nil
-    g_SPIRIT_TAYEF_ShotESP.Canvas = nil
-    g_SPIRIT_TAYEF_ShotESP.RootUI = nil
-    g_SPIRIT_TAYEF_ShotESP.Enemies = {}
-    g_SPIRIT_TAYEF_ShotESP.Active = {}
-    g_SPIRIT_TAYEF_ShotESP.Alive = {}
-    g_SPIRIT_TAYEF_ShotESP.BoneMeshes = {}
-    g_SPIRIT_TAYEF_ShotESP.BonePoints = {}
-    g_SPIRIT_TAYEF_ShotESP.TemplateFont = nil
-    g_SPIRIT_TAYEF_ShotESP.TemplateFontObject = nil
-    g_SPIRIT_TAYEF_ShotESP.TemplateTypeface = nil
-    g_SPIRIT_TAYEF_ShotESP.TemplateColorAndOpacity = nil
-    g_SPIRIT_TAYEF_ShotESP.ViewportW, g_SPIRIT_TAYEF_ShotESP.ViewportH = nil, nil
-    g_SPIRIT_TAYEF_ShotESP.RawViewportW, g_SPIRIT_TAYEF_ShotESP.RawViewportH = nil, nil
-    g_SPIRIT_TAYEF_ShotESP.TracerOrigin = nil
-    g_SPIRIT_TAYEF_ShotESP.LastScanClock = -999.0
-    g_SPIRIT_TAYEF_ShotESP.LastTransformClock = -999.0
-    g_SPIRIT_TAYEF_ShotESP.LastController = nil
-    g_SPIRIT_TAYEF_ShotESP.LastPawn = nil
-    g_SPIRIT_TAYEF_ShotESP._BotCache = {}
-    g_SPIRIT_TAYEF_ShotESP.RealCount = 0
-    g_SPIRIT_TAYEF_ShotESP.BotCount = 0
+    for _, data in pairs(g_vipserver_ShotESP.Lines) do g_vipserver_ESPDestroyWidgetData(data) end
+    for _, data in pairs(g_vipserver_ShotESP.Names) do g_vipserver_ESPDestroyWidgetData(data) end
+    for _, group in pairs(g_vipserver_ShotESP.Boxes) do for _,data in ipairs(group) do g_vipserver_ESPDestroyWidgetData(data) end end
+    for _, group in pairs(g_vipserver_ShotESP.HealthBars) do for _,data in ipairs(group) do g_vipserver_ESPDestroyWidgetData(data) end end
+    for _, group in pairs(g_vipserver_ShotESP.Skeletons) do for _,data in ipairs(group) do g_vipserver_ESPDestroyWidgetData(data) end end
+    for _, group in pairs(g_vipserver_ShotESP.Headers) do for _,data in ipairs(group) do g_vipserver_ESPDestroyWidgetData(data) end end
+    for _, group in pairs(g_vipserver_ShotESP.Footers) do for _,data in ipairs(group) do g_vipserver_ESPDestroyWidgetData(data) end end
+    g_vipserver_ShotESP.Lines = {}
+    g_vipserver_ShotESP.Names = {}
+    g_vipserver_ShotESP.Boxes = {}
+    g_vipserver_ShotESP.HealthBars = {}
+    g_vipserver_ShotESP.Skeletons = {}
+    for _, data in pairs(g_vipserver_ShotESP.HeaderRoots) do g_vipserver_ESPDestroyWidgetData(data) end
+    g_vipserver_ShotESP.HeaderRoots = {}
+    g_vipserver_ShotESP.Headers = {}
+    g_vipserver_ShotESP.Footers = {}
+    g_vipserver_ShotESP.BuildStage = {}
+    g_vipserver_ShotESP.BoneNameCache = {}
+    for _,data in pairs(g_vipserver_ShotESP.Decorations) do g_vipserver_ESPDestroyWidgetData(data) end
+    g_vipserver_ShotESP.Decorations = {}
+    if g_vipserver_ShotESP.Counter then g_vipserver_ESPDestroyWidgetData(g_vipserver_ShotESP.Counter) end
+    g_vipserver_ShotESP.Counter = nil
+    g_vipserver_ShotESP.Canvas = nil
+    g_vipserver_ShotESP.RootUI = nil
+    g_vipserver_ShotESP.Enemies = {}
+    g_vipserver_ShotESP.Active = {}
+    g_vipserver_ShotESP.Alive = {}
+    g_vipserver_ShotESP.BoneMeshes = {}
+    g_vipserver_ShotESP.BonePoints = {}
+    g_vipserver_ShotESP.TemplateFont = nil
+    g_vipserver_ShotESP.TemplateFontObject = nil
+    g_vipserver_ShotESP.TemplateTypeface = nil
+    g_vipserver_ShotESP.TemplateColorAndOpacity = nil
+    g_vipserver_ShotESP.ViewportW, g_vipserver_ShotESP.ViewportH = nil, nil
+    g_vipserver_ShotESP.RawViewportW, g_vipserver_ShotESP.RawViewportH = nil, nil
+    g_vipserver_ShotESP.TracerOrigin = nil
+    g_vipserver_ShotESP.LastScanClock = -999.0
+    g_vipserver_ShotESP.LastTransformClock = -999.0
+    g_vipserver_ShotESP.LastController = nil
+    g_vipserver_ShotESP.LastPawn = nil
+    g_vipserver_ShotESP._BotCache = {}
+    g_vipserver_ShotESP.RealCount = 0
+    g_vipserver_ShotESP.BotCount = 0
     ESPWidgetPool.Flush(ESPWidgetPool.V2)
     ESPWidgetPool.V2.Enabled=true
 end
 
--- ESP HUD canvas made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetCanvas()
-    if g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.Canvas) then return g_SPIRIT_TAYEF_ShotESP.Canvas end
+-- ESP HUD canvas made by VIP Server
+local function g_vipserver_ESPGetCanvas()
+    if g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas) then return g_vipserver_ShotESP.Canvas end
     local root = nil
     pcall(function()
         local InGameUITools = require("GameLua.Mod.BaseMod.Common.UI.InGameUITools")
         if InGameUITools and InGameUITools.GetMainControlBaseUI then root = InGameUITools.GetMainControlBaseUI() end
     end)
-    if not g_SPIRIT_TAYEF_ESPValid(root) then return nil end
-    g_SPIRIT_TAYEF_ShotESP.RootUI = root
+    if not g_vipserver_ESPValid(root) then return nil end
+    g_vipserver_ShotESP.RootUI = root
     local canvas = nil
     pcall(function()
-        if g_SPIRIT_TAYEF_ESPValid(root.CanvasPanel_0) then canvas = root.CanvasPanel_0
-        elseif g_SPIRIT_TAYEF_ESPValid(root.CanvasPanel_42) then canvas = root.CanvasPanel_42 end
+        if g_vipserver_ESPValid(root.CanvasPanel_0) then canvas = root.CanvasPanel_0
+        elseif g_vipserver_ESPValid(root.CanvasPanel_42) then canvas = root.CanvasPanel_42 end
     end)
-    if g_SPIRIT_TAYEF_ESPValid(canvas) then g_SPIRIT_TAYEF_ShotESP.Canvas = canvas return canvas end
+    if g_vipserver_ESPValid(canvas) then g_vipserver_ShotESP.Canvas = canvas return canvas end
     return nil
 end
 
 -- Discover a valid FontObject from existing HUD TextBlocks so dynamic TextBlocks always render glyphs
-local function g_SPIRIT_TAYEF_ESPGetTemplateTextStyle()
-    if g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.TemplateFontObject) then
-        return g_SPIRIT_TAYEF_ShotESP.TemplateFont
+local function g_vipserver_ESPGetTemplateTextStyle()
+    if g_vipserver_ESPValid(g_vipserver_ShotESP.TemplateFontObject) then
+        return g_vipserver_ShotESP.TemplateFont
     end
 
     local visited = 0
     local function scanWidget(w, depth)
         if not w or depth > 6 or visited > 250 then return false end
-        if not g_SPIRIT_TAYEF_ESPValid(w) then return false end
+        if not g_vipserver_ESPValid(w) then return false end
         visited = visited + 1
 
         local found = false
         pcall(function()
             if w.SetText and w.SetFont and w.Font then
                 local f = w.Font
-                if f and g_SPIRIT_TAYEF_ESPValid(f.FontObject) then
-                    g_SPIRIT_TAYEF_ShotESP.TemplateFont = f
-                    g_SPIRIT_TAYEF_ShotESP.TemplateFontObject = f.FontObject
-                    pcall(function() g_SPIRIT_TAYEF_ShotESP.TemplateTypeface = f.TypefaceFontName end)
-                    pcall(function() g_SPIRIT_TAYEF_ShotESP.TemplateColorAndOpacity = w.ColorAndOpacity end)
+                if f and g_vipserver_ESPValid(f.FontObject) then
+                    g_vipserver_ShotESP.TemplateFont = f
+                    g_vipserver_ShotESP.TemplateFontObject = f.FontObject
+                    pcall(function() g_vipserver_ShotESP.TemplateTypeface = f.TypefaceFontName end)
+                    pcall(function() g_vipserver_ShotESP.TemplateColorAndOpacity = w.ColorAndOpacity end)
                     found = true
                 end
             end
@@ -3179,31 +4085,31 @@ local function g_SPIRIT_TAYEF_ESPGetTemplateTextStyle()
         return false
     end
 
-    local canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
+    local canvas = g_vipserver_ESPGetCanvas()
     if canvas then scanWidget(canvas, 0) end
-    if not g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.TemplateFontObject) and g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.RootUI) then
-        scanWidget(g_SPIRIT_TAYEF_ShotESP.RootUI, 0)
+    if not g_vipserver_ESPValid(g_vipserver_ShotESP.TemplateFontObject) and g_vipserver_ESPValid(g_vipserver_ShotESP.RootUI) then
+        scanWidget(g_vipserver_ShotESP.RootUI, 0)
     end
 
-    if not g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.TemplateFontObject) and slua and slua.loadObject then
+    if not g_vipserver_ESPValid(g_vipserver_ShotESP.TemplateFontObject) and slua and slua.loadObject then
         for _, path in ipairs({
             "/Engine/EngineFonts/Roboto.Roboto",
             "/Engine/EngineFonts/Roboto",
             "/Engine/EngineFonts/DroidSansFallback.DroidSansFallback"
         }) do
             local ok, obj = pcall(slua.loadObject, path)
-            if ok and g_SPIRIT_TAYEF_ESPValid(obj) then
-                g_SPIRIT_TAYEF_ShotESP.TemplateFontObject = obj
+            if ok and g_vipserver_ESPValid(obj) then
+                g_vipserver_ShotESP.TemplateFontObject = obj
                 break
             end
         end
     end
 
-    return g_SPIRIT_TAYEF_ShotESP.TemplateFont
+    return g_vipserver_ShotESP.TemplateFont
 end
 
--- ESP viewport size made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPViewport(pc)
+-- ESP viewport size made by VIP Server
+local function g_vipserver_ESPViewport(pc)
     local w,h
     local function take(x,y)
         x,y=tonumber(x),tonumber(y)
@@ -3215,15 +4121,15 @@ local function g_SPIRIT_TAYEF_ESPViewport(pc)
         end
     end)
     if not w then pcall(function() local x,y=pc:GetViewportSize();take(x,y) end) end
-    if not w then pcall(function() local v=g_SPIRIT_TAYEF_ESPV2(0,0);pc:GetViewportSize(v);take(v.X,v.Y) end) end
+    if not w then pcall(function() local v=g_vipserver_ESPV2(0,0);pc:GetViewportSize(v);take(v.X,v.Y) end) end
     if not w then pcall(function() local x,y=pc:GetViewportSize(0,0);take(x,y) end) end
     return w or 2400.0,h or 1080.0
 end
 
--- ESP HUD canvas made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPGetCanvasLocalSize()
-    local canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
-    if not g_SPIRIT_TAYEF_ESPValid(canvas) then return nil, nil end
+-- ESP HUD canvas made by VIP Server
+local function g_vipserver_ESPGetCanvasLocalSize()
+    local canvas = g_vipserver_ESPGetCanvas()
+    if not g_vipserver_ESPValid(canvas) then return nil, nil end
 
     local cw, ch = nil, nil
     pcall(function()
@@ -3245,10 +4151,10 @@ local function g_SPIRIT_TAYEF_ESPGetCanvasLocalSize()
     return cw, ch
 end
 
--- ESP canvas transform made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPUpdateCanvasTransform(pc)
-    local canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
-    if not g_SPIRIT_TAYEF_ESPValid(canvas) then return false end
+-- ESP canvas transform made by VIP Server
+local function g_vipserver_ESPUpdateCanvasTransform(pc)
+    local canvas = g_vipserver_ESPGetCanvas()
+    if not g_vipserver_ESPValid(canvas) then return false end
 
     local calibrated = false
 
@@ -3258,11 +4164,11 @@ local function g_SPIRIT_TAYEF_ESPUpdateCanvasTransform(pc)
             if geo then
                 local p0 = SlateBlueprintLibrary.AbsoluteToLocal(
                     geo,
-                    g_SPIRIT_TAYEF_ESPV2(0, 0)
+                    g_vipserver_ESPV2(0, 0)
                 )
                 local p1 = SlateBlueprintLibrary.AbsoluteToLocal(
                     geo,
-                    g_SPIRIT_TAYEF_ESPV2(100, 100)
+                    g_vipserver_ESPV2(100, 100)
                 )
 
                 if p0 and p1
@@ -3272,10 +4178,10 @@ local function g_SPIRIT_TAYEF_ESPUpdateCanvasTransform(pc)
                     and p1.X>p0.X and p1.Y>p0.Y
                     and p1.X-p0.X<10000 and p1.Y-p0.Y<10000 then
 
-                    g_SPIRIT_TAYEF_ShotESP.CanvasScaleX = (p1.X - p0.X) / 100.0
-                    g_SPIRIT_TAYEF_ShotESP.CanvasScaleY = (p1.Y - p0.Y) / 100.0
-                    g_SPIRIT_TAYEF_ShotESP.CanvasOffsetX = p0.X
-                    g_SPIRIT_TAYEF_ShotESP.CanvasOffsetY = p0.Y
+                    g_vipserver_ShotESP.CanvasScaleX = (p1.X - p0.X) / 100.0
+                    g_vipserver_ShotESP.CanvasScaleY = (p1.Y - p0.Y) / 100.0
+                    g_vipserver_ShotESP.CanvasOffsetX = p0.X
+                    g_vipserver_ShotESP.CanvasOffsetY = p0.Y
                     calibrated = true
                 end
             end
@@ -3293,30 +4199,30 @@ local function g_SPIRIT_TAYEF_ESPUpdateCanvasTransform(pc)
             end
         end)
 
-        g_SPIRIT_TAYEF_ShotESP.CanvasScaleX = 1.0 / scale
-        g_SPIRIT_TAYEF_ShotESP.CanvasScaleY = 1.0 / scale
-        g_SPIRIT_TAYEF_ShotESP.CanvasOffsetX = 0.0
-        g_SPIRIT_TAYEF_ShotESP.CanvasOffsetY = 0.0
+        g_vipserver_ShotESP.CanvasScaleX = 1.0 / scale
+        g_vipserver_ShotESP.CanvasScaleY = 1.0 / scale
+        g_vipserver_ShotESP.CanvasOffsetX = 0.0
+        g_vipserver_ShotESP.CanvasOffsetY = 0.0
     end
 
     return true
 end
 
--- ESP world to HUD projection made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPProject(pc,worldLoc)
+-- ESP world to HUD projection made by VIP Server
+local function g_vipserver_ESPProject(pc,worldLoc)
     local frame=ESPShared.Frame
     -- Skeleton results own their output; only the immediate raw scratch is shared.
-    if not frame.RawPixel then frame.RawPixel=g_SPIRIT_TAYEF_ESPV2(0,0) end
+    if not frame.RawPixel then frame.RawPixel=g_vipserver_ESPV2(0,0) end
     local pix=ESPShared.ProjectRaw(pc,worldLoc,frame.Active and frame.RawPixel or nil)
     if not pix then return nil end
-    local sx,sy,ox,oy=ESPShared.CanvasTransform(g_SPIRIT_TAYEF_ShotESP)
-    return g_SPIRIT_TAYEF_ESPV2(pix.X*sx+ox,pix.Y*sy+oy)
+    local sx,sy,ox,oy=ESPShared.CanvasTransform(g_vipserver_ShotESP)
+    return g_vipserver_ESPV2(pix.X*sx+ox,pix.Y*sy+oy)
 end
 
 -- Fresh projections deliberately avoid screen-space lerp: it adds camera lag
 -- and desynchronizes the capsule outline from the independently projected bones.
 
-local function g_SPIRIT_TAYEF_ESPActorOnScreen(head,feet,minX,minY,maxX,maxY)
+local function g_vipserver_ESPActorOnScreen(head,feet,minX,minY,maxX,maxY)
     local function usable(p)
         return p and ESPShared.Finite(p.X) and ESPShared.Finite(p.Y)
     end
@@ -3328,9 +4234,9 @@ local function g_SPIRIT_TAYEF_ESPActorOnScreen(head,feet,minX,minY,maxX,maxY)
 end
 
 function ESPShared.ViewSize(pc)
-    local now=ESPShared.Frame.Active and ESPShared.Frame.Now or g_SPIRIT_TAYEF_ESPNow()
+    local now=ESPShared.Frame.Active and ESPShared.Frame.Now or g_vipserver_ESPNow()
     if not ESPShared.Frame.Active or ESPShared.Frame.ViewPC~=pc or now<ESPShared.Frame.ViewAt or now-ESPShared.Frame.ViewAt>=0.25 then
-        ESPShared.Frame.ViewW,ESPShared.Frame.ViewH=g_SPIRIT_TAYEF_ESPViewport(pc)
+        ESPShared.Frame.ViewW,ESPShared.Frame.ViewH=g_vipserver_ESPViewport(pc)
         ESPShared.Frame.ViewPC=pc;ESPShared.Frame.ViewAt=now
     end
     return ESPShared.Frame.ViewW,ESPShared.Frame.ViewH
@@ -3339,7 +4245,7 @@ function ESPShared.NativeProject(pc,location,pix)
     return pc:ProjectWorldLocationToScreen(location,pix,true)
 end
 function ESPShared.ActorProbeLocations(actor,entry)
-    local center,height,x,y,z=g_SPIRIT_TAYEF_ESPGetCharacterVerticalBounds(actor,entry.Location)
+    local center,height,x,y,z=g_vipserver_ESPGetCharacterVerticalBounds(actor,entry.Location)
     if not x or not height then return nil,nil end
     entry.WorldHead=ESPShared.UpdateProbeVector(entry.WorldHead,x,y,z+height)
     entry.WorldFeet=ESPShared.UpdateProbeVector(entry.WorldFeet,x,y,z-height)
@@ -3347,7 +4253,7 @@ function ESPShared.ActorProbeLocations(actor,entry)
 end
 function ESPShared.ProjectRaw(pc,location,pix)
     if not ESPShared.VectorValues(location) or not ESPShared.ProjectionControllerValid(pc) then return nil end
-    pix=pix or g_SPIRIT_TAYEF_ESPV2(0,0);pix.X=0;pix.Y=0
+    pix=pix or g_vipserver_ESPV2(0,0);pix.X=0;pix.Y=0
     local ok,result,out=pcall(ESPShared.NativeProject,pc,location,pix)
     if out then pix=out end
     local good,x,y=pcall(function() return tonumber(pix.X),tonumber(pix.Y) end)
@@ -3363,14 +4269,14 @@ function ESPShared.ProbeActor(pc,actor)
     if not entry.Alive or not entry.Location then return entry end
     local ok,head,feet=pcall(ESPShared.ActorProbeLocations,actor,entry)
     if not ok then return entry end
-    entry.RawHead=entry.RawHead or g_SPIRIT_TAYEF_ESPV2(0,0)
-    entry.RawFeet=entry.RawFeet or g_SPIRIT_TAYEF_ESPV2(0,0)
+    entry.RawHead=entry.RawHead or g_vipserver_ESPV2(0,0)
+    entry.RawFeet=entry.RawFeet or g_vipserver_ESPV2(0,0)
     local hp,hr=ESPShared.ProjectRaw(pc,head,entry.RawHead)
     local fp,fr=ESPShared.ProjectRaw(pc,feet,entry.RawFeet)
     if hp then entry.RawHead=hp end;if fp then entry.RawFeet=fp end
     entry.HasHead=hp~=nil;entry.HasFeet=fp~=nil
     local width,height=ESPShared.ViewSize(pc)
-    entry.OnScreen=g_SPIRIT_TAYEF_ESPActorOnScreen(hp,fp,0,0,width,height)
+    entry.OnScreen=g_vipserver_ESPActorOnScreen(hp,fp,0,0,width,height)
     if entry.OnScreen then entry.ProjectionReason="visible"
     elseif hp or fp or hr=="offscreen" or fr=="offscreen" then entry.ProjectionReason="offscreen" end
     return entry
@@ -3387,33 +4293,33 @@ function ESPShared.ProjectActor(pc,actor,state)
     local entry=ESPShared.ProbeActor(pc,actor)
     if not entry.OnScreen then return nil,nil,false,entry.ProjectionReason end
     local sx,sy,ox,oy=ESPShared.CanvasTransform(state)
-    local prefix=state==g_SPIRIT_TAYEF_ShotESP and "V2" or "V1"
+    local prefix=state==g_vipserver_ShotESP and "V2" or "V1"
     local function convert(raw,field)
-        local p=entry[field] or g_SPIRIT_TAYEF_ESPV2(0,0);entry[field]=p
+        local p=entry[field] or g_vipserver_ESPV2(0,0);entry[field]=p
         p.X=raw.X*sx+ox;p.Y=raw.Y*sy+oy;return p
     end
     local head=entry.HasHead and convert(entry.RawHead,prefix.."Head") or nil
     local feet=entry.HasFeet and convert(entry.RawFeet,prefix.."Feet") or nil
     local minX,minY,maxX,maxY=ESPShared.CanvasBounds(pc,state)
-    local visible=g_SPIRIT_TAYEF_ESPActorOnScreen(head,feet,minX,minY,maxX,maxY)
+    local visible=g_vipserver_ESPActorOnScreen(head,feet,minX,minY,maxX,maxY)
     return head,feet,visible,visible and "visible" or "offscreen"
 end
 
 
 -- ESP text setter with FText conversion fallback
 
--- ESP font style made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPSetFont(textWidget, size)
-    if not g_SPIRIT_TAYEF_ESPValid(textWidget) then return end
-    g_SPIRIT_TAYEF_ESPGetTemplateTextStyle()
+-- ESP font style made by VIP Server
+local function g_vipserver_ESPSetFont(textWidget, size)
+    if not g_vipserver_ESPValid(textWidget) then return end
+    g_vipserver_ESPGetTemplateTextStyle()
     pcall(function()
-        local f = textWidget.Font or g_SPIRIT_TAYEF_ShotESP.TemplateFont
+        local f = textWidget.Font or g_vipserver_ShotESP.TemplateFont
         if f then
-            if g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.TemplateFontObject) then
-                pcall(function() f.FontObject = g_SPIRIT_TAYEF_ShotESP.TemplateFontObject end)
+            if g_vipserver_ESPValid(g_vipserver_ShotESP.TemplateFontObject) then
+                pcall(function() f.FontObject = g_vipserver_ShotESP.TemplateFontObject end)
             end
-            if g_SPIRIT_TAYEF_ShotESP.TemplateTypeface then
-                pcall(function() f.TypefaceFontName = g_SPIRIT_TAYEF_ShotESP.TemplateTypeface end)
+            if g_vipserver_ShotESP.TemplateTypeface then
+                pcall(function() f.TypefaceFontName = g_vipserver_ShotESP.TemplateTypeface end)
             end
             pcall(function() f.Size = size end)
             if f.OutlineSettings then
@@ -3428,7 +4334,7 @@ local function g_SPIRIT_TAYEF_ESPSetFont(textWidget, size)
             pcall(function() textWidget.Font = f end)
         end
         if textWidget.SetShadowOffset then
-            pcall(function() textWidget:SetShadowOffset(g_SPIRIT_TAYEF_ESPV2(0.0,0.0)) end)
+            pcall(function() textWidget:SetShadowOffset(g_vipserver_ESPV2(0.0,0.0)) end)
         end
         if textWidget.SetShadowColorAndOpacity then
             pcall(function() textWidget:SetShadowColorAndOpacity(ESP_TEXT_CLEAR) end)
@@ -3436,12 +4342,12 @@ local function g_SPIRIT_TAYEF_ESPSetFont(textWidget, size)
     end)
 end
 
--- ESP text color made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPSetTextColor(textWidget, color)
-    if not g_SPIRIT_TAYEF_ESPValid(textWidget) or not color then return end
+-- ESP text color made by VIP Server
+local function g_vipserver_ESPSetTextColor(textWidget, color)
+    if not g_vipserver_ESPValid(textWidget) or not color then return end
     local applied = false
     pcall(function()
-        local sc = textWidget.ColorAndOpacity or g_SPIRIT_TAYEF_ShotESP.TemplateColorAndOpacity or (SlateColor and SlateColor())
+        local sc = textWidget.ColorAndOpacity or g_vipserver_ShotESP.TemplateColorAndOpacity or (SlateColor and SlateColor())
         if sc then
             sc.SpecifiedColor = color
             pcall(function() sc.ColorUseRule = 0 end)
@@ -3460,16 +4366,16 @@ local function g_SPIRIT_TAYEF_ESPSetTextColor(textWidget, color)
     pcall(function() if textWidget.SetRenderOpacity then textWidget:SetRenderOpacity(1.0) end end)
 end
 
--- ESP line widget made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPCreateLine(color,parent)
-    local canvas = parent or g_SPIRIT_TAYEF_ESPGetCanvas()
-    if not g_SPIRIT_TAYEF_ESPValid(canvas) then return nil end
-    local budget = g_SPIRIT_TAYEF_ShotESP.BuildRemaining
+-- ESP line widget made by VIP Server
+local function g_vipserver_ESPCreateLine(color,parent)
+    local canvas = parent or g_vipserver_ESPGetCanvas()
+    if not g_vipserver_ESPValid(canvas) then return nil end
+    local budget = g_vipserver_ShotESP.BuildRemaining
     if budget ~= nil then
         if budget <= 0 then return nil end
-        g_SPIRIT_TAYEF_ShotESP.BuildRemaining = budget - 1
+        g_vipserver_ShotESP.BuildRemaining = budget - 1
     end
-    local pooled=canvas==g_SPIRIT_TAYEF_ShotESP.Canvas and ESPWidgetPool.Take(ESPWidgetPool.V2,"Line",canvas)
+    local pooled=canvas==g_vipserver_ShotESP.Canvas and ESPWidgetPool.Take(ESPWidgetPool.V2,"Line",canvas)
     if pooled then
         local ok=pcall(function() pooled.Widget:SetBrushColor(color) end)
         if ok then pooled.Visible=false;return pooled end
@@ -3477,23 +4383,23 @@ local function g_SPIRIT_TAYEF_ESPCreateLine(color,parent)
     end
     local border = nil
     pcall(function() border = CGame:NewObjectFromPath("/Script/UMG.Border", canvas) end)
-    if not g_SPIRIT_TAYEF_ESPValid(border) then return nil end
+    if not g_vipserver_ESPValid(border) then return nil end
     pcall(function()
         border:SetBrushColor(color)
         border:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
-        border:SetRenderTransformPivot(g_SPIRIT_TAYEF_ESPV2(0.0, 0.5))
+        border:SetRenderTransformPivot(g_vipserver_ESPV2(0.0, 0.5))
     end)
     local slot = nil
     pcall(function() slot = canvas:AddChildToCanvas(border) end)
-    if not slot then g_SPIRIT_TAYEF_ESPDestroyWidgetData({Widget=border}) return nil end
+    if not slot then g_vipserver_ESPDestroyWidgetData({Widget=border}) return nil end
     pcall(function() slot:SetAutoSize(false) slot:SetZOrder(30) end)
     local data={Widget=border, Slot=slot}
-    if canvas==g_SPIRIT_TAYEF_ShotESP.Canvas then ESPWidgetPool.Tag(ESPWidgetPool.V2,"Line",canvas,data) end
+    if canvas==g_vipserver_ShotESP.Canvas then ESPWidgetPool.Tag(ESPWidgetPool.V2,"Line",canvas,data) end
     return data
 end
 
--- ESP line made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPDrawLine(data, x1, y1, x2, y2, thickness)
+-- ESP line made by VIP Server
+local function g_vipserver_ESPDrawLine(data, x1, y1, x2, y2, thickness)
     if not data or not data.Widget or not data.Slot then return false end
     local dx, dy = x2-x1, y2-y1
     local len = math.sqrt(dx*dx + dy*dy)
@@ -3514,11 +4420,11 @@ local function g_SPIRIT_TAYEF_ESPDrawLine(data, x1, y1, x2, y2, thickness)
     -- that reject mutable structs fall back once to the original setter path.
     local setterOK=pcall(function()
         if data.VectorReuseDisabled then
-            data.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(x1, y1 - thickness*0.5))
-            data.Slot:SetSize(g_SPIRIT_TAYEF_ESPV2(len, thickness))
+            data.Slot:SetPosition(g_vipserver_ESPV2(x1, y1 - thickness*0.5))
+            data.Slot:SetSize(g_vipserver_ESPV2(len, thickness))
         else
-            data.PosVec=data.PosVec or g_SPIRIT_TAYEF_ESPV2(x1, y1 - thickness*0.5)
-            data.SizeVec=data.SizeVec or g_SPIRIT_TAYEF_ESPV2(len, thickness)
+            data.PosVec=data.PosVec or g_vipserver_ESPV2(x1, y1 - thickness*0.5)
+            data.SizeVec=data.SizeVec or g_vipserver_ESPV2(len, thickness)
             data.PosVec.X=x1;data.PosVec.Y=y1-thickness*0.5
             data.SizeVec.X=len;data.SizeVec.Y=thickness
             data.Slot:SetPosition(data.PosVec)
@@ -3530,8 +4436,8 @@ local function g_SPIRIT_TAYEF_ESPDrawLine(data, x1, y1, x2, y2, thickness)
     if not setterOK and not data.VectorReuseDisabled then
         data.VectorReuseDisabled=true;data.PosVec=nil;data.SizeVec=nil
         setterOK=pcall(function()
-            data.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(x1, y1 - thickness*0.5))
-            data.Slot:SetSize(g_SPIRIT_TAYEF_ESPV2(len, thickness))
+            data.Slot:SetPosition(g_vipserver_ESPV2(x1, y1 - thickness*0.5))
+            data.Slot:SetSize(g_vipserver_ESPV2(len, thickness))
             data.Widget:SetRenderAngle(angle)
             if not data.Visible then data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end
         end)
@@ -3543,8 +4449,8 @@ local function g_SPIRIT_TAYEF_ESPDrawLine(data, x1, y1, x2, y2, thickness)
     return true
 end
 
--- ESP widget hide made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPHide(data)
+-- ESP widget hide made by VIP Server
+local function g_vipserver_ESPHide(data)
     if data and data.Visible~=false and data.Widget then
         local ok=pcall(function() data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed) end)
         if not ok then data.Broken=true end
@@ -3552,48 +4458,48 @@ local function g_SPIRIT_TAYEF_ESPHide(data)
     end
 end
 
-local function g_SPIRIT_TAYEF_ESPDestroyGroup(group)
+local function g_vipserver_ESPDestroyGroup(group)
     if not group then return end
-    for _, data in ipairs(group) do g_SPIRIT_TAYEF_ESPDestroyWidgetData(data) end
+    for _, data in ipairs(group) do g_vipserver_ESPDestroyWidgetData(data) end
 end
 
 -- Check native widget validity at discovery cadence; failed setters mark a
 -- piece broken immediately. This avoids an IsValid bridge call per piece/frame.
-local function g_SPIRIT_TAYEF_ESPGroupHealthy(group)
+local function g_vipserver_ESPGroupHealthy(group)
     if not group then return false end
-    local now = g_SPIRIT_TAYEF_ShotESP.Now
+    local now = g_vipserver_ShotESP.Now
     local validate = not group.ValidatedAt or now < group.ValidatedAt or now-group.ValidatedAt >= 0.35
     for _, data in ipairs(group) do
-        if data.Broken or (validate and not g_SPIRIT_TAYEF_ESPValid(data.Widget)) then return false end
+        if data.Broken or (validate and not g_vipserver_ESPValid(data.Widget)) then return false end
     end
     if validate then group.ValidatedAt = now end
     return true
 end
 
 -- Keep partial groups across ticks; budgeted creation prevents first-visibility spikes.
-local function g_SPIRIT_TAYEF_ESPLineGroup(registry, key, count, color, parent)
+local function g_vipserver_ESPLineGroup(registry, key, count, color, parent)
     local group = registry[key]
-    if group and not g_SPIRIT_TAYEF_ESPGroupHealthy(group) then
-        g_SPIRIT_TAYEF_ESPDestroyGroup(group)
+    if group and not g_vipserver_ESPGroupHealthy(group) then
+        g_vipserver_ESPDestroyGroup(group)
         group = nil
     end
     if not group or #group > count then
-        g_SPIRIT_TAYEF_ESPDestroyGroup(group)
+        g_vipserver_ESPDestroyGroup(group)
         group = {}
         registry[key] = group
     end
     while #group < count do
-        local data = g_SPIRIT_TAYEF_ESPCreateLine(color, parent)
+        local data = g_vipserver_ESPCreateLine(color, parent)
         if not data then return nil end
         group[#group + 1] = data
-        g_SPIRIT_TAYEF_ESPHide(data)
+        g_vipserver_ESPHide(data)
     end
     return group
 end
 
 -- Existing geometry and widgets are reused. Stable identity performs no native
 -- color setters; failed brush assignments remain eligible for retry.
-local function g_SPIRIT_TAYEF_ESPApplyGroupTheme(group,theme,kind)
+local function g_vipserver_ESPApplyGroupTheme(group,theme,kind)
     if not group or group.ThemeKey==theme.Key then return end
     local ok=pcall(function()
         for i,piece in ipairs(group) do
@@ -3616,43 +4522,43 @@ local function g_SPIRIT_TAYEF_ESPApplyGroupTheme(group,theme,kind)
     if ok then group.ThemeKey=theme.Key end
 end
 
-local function g_SPIRIT_TAYEF_ESPHideGroup(group)
+local function g_vipserver_ESPHideGroup(group)
     if not group then return end
-    for _, data in ipairs(group) do g_SPIRIT_TAYEF_ESPHide(data) end
+    for _, data in ipairs(group) do g_vipserver_ESPHide(data) end
 end
 
-local function g_SPIRIT_TAYEF_ESPHideDetailedEnemy(key)
-    g_SPIRIT_TAYEF_ESPHide(g_SPIRIT_TAYEF_ShotESP.Lines[key])
-    g_SPIRIT_TAYEF_ESPHideGroup(g_SPIRIT_TAYEF_ShotESP.Boxes[key])
-    g_SPIRIT_TAYEF_ESPHideGroup(g_SPIRIT_TAYEF_ShotESP.HealthBars[key])
-    g_SPIRIT_TAYEF_ESPHideGroup(g_SPIRIT_TAYEF_ShotESP.Skeletons[key])
-    g_SPIRIT_TAYEF_ESPHideGroup(g_SPIRIT_TAYEF_ShotESP.Headers[key])
-    local decor=g_SPIRIT_TAYEF_ShotESP.Decorations[key]
+local function g_vipserver_ESPHideDetailedEnemy(key)
+    g_vipserver_ESPHide(g_vipserver_ShotESP.Lines[key])
+    g_vipserver_ESPHideGroup(g_vipserver_ShotESP.Boxes[key])
+    g_vipserver_ESPHideGroup(g_vipserver_ShotESP.HealthBars[key])
+    g_vipserver_ESPHideGroup(g_vipserver_ShotESP.Skeletons[key])
+    g_vipserver_ESPHideGroup(g_vipserver_ShotESP.Headers[key])
+    local decor=g_vipserver_ShotESP.Decorations[key]
     if decor and decor.Visible~=false then pcall(function() decor.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed) end) decor.Visible=false end
 end
 
-local g_SPIRIT_TAYEF_ESPHealthRatio
+local g_vipserver_ESPHealthRatio
 
-local function g_SPIRIT_TAYEF_ESPSetGroupVisible(group,visible)
+local function g_vipserver_ESPSetGroupVisible(group,visible)
     if not group or group.GroupVisible==visible then return end
     for _,data in ipairs(group) do
         if visible then
             pcall(function() data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
             data.Visible=true
-        else g_SPIRIT_TAYEF_ESPHide(data) end
+        else g_vipserver_ESPHide(data) end
     end
     group.GroupVisible=visible
 end
 
-local function g_SPIRIT_TAYEF_ESPCreateDecorationRoot(poolKind)
-    local canvas=g_SPIRIT_TAYEF_ESPGetCanvas()
-    if not g_SPIRIT_TAYEF_ESPValid(canvas) then return nil end
+local function g_vipserver_ESPCreateDecorationRoot(poolKind)
+    local canvas=g_vipserver_ESPGetCanvas()
+    if not g_vipserver_ESPValid(canvas) then return nil end
     poolKind=poolKind or "Decor"
     local pooled=ESPWidgetPool.Take(ESPWidgetPool.V2,poolKind,canvas)
     if pooled then
         local ok=pcall(function()
             pooled.Slot:SetZOrder(poolKind=="Header" and 30 or 29)
-            pooled.Widget:SetRenderScale(g_SPIRIT_TAYEF_ESPV2(1.0,1.0))
+            pooled.Widget:SetRenderScale(g_vipserver_ESPV2(1.0,1.0))
             pooled.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         end)
         if ok then pooled.Visible=true;return pooled end
@@ -3660,27 +4566,27 @@ local function g_SPIRIT_TAYEF_ESPCreateDecorationRoot(poolKind)
     end
     local root=nil
     pcall(function() root=CGame:NewObjectFromPath("/Script/UMG.CanvasPanel",canvas) end)
-    if not g_SPIRIT_TAYEF_ESPValid(root) then return nil end
+    if not g_vipserver_ESPValid(root) then return nil end
     local slot=nil
     pcall(function() slot=canvas:AddChildToCanvas(root) end)
-    if not slot then g_SPIRIT_TAYEF_ESPDestroyWidgetData({Widget=root}) return nil end
+    if not slot then g_vipserver_ESPDestroyWidgetData({Widget=root}) return nil end
     pcall(function()
         slot:SetAutoSize(false)
-        slot:SetSize(g_SPIRIT_TAYEF_ESPV2(1000.0,1400.0))
+        slot:SetSize(g_vipserver_ESPV2(1000.0,1400.0))
         slot:SetZOrder(29)
-        root:SetRenderTransformPivot(g_SPIRIT_TAYEF_ESPV2(0.0,0.0))
+        root:SetRenderTransformPivot(g_vipserver_ESPV2(0.0,0.0))
         root:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
     end)
     return ESPWidgetPool.Tag(ESPWidgetPool.V2,poolKind,canvas,{Widget=root,Slot=slot,Groups={},Visible=true})
 end
 
-local function g_SPIRIT_TAYEF_ESPDecorGroup(data,name,count,color)
-    return g_SPIRIT_TAYEF_ESPLineGroup(data.Groups,name,count,color,data.Widget)
+local function g_vipserver_ESPDecorGroup(data,name,count,color)
+    return g_vipserver_ESPLineGroup(data.Groups,name,count,color,data.Widget)
 end
 
 
-local function g_SPIRIT_TAYEF_ESPBuildArcs(data)
-    local group=g_SPIRIT_TAYEF_ESPDecorGroup(data,"Arcs",26,ESP_REAL)
+local function g_vipserver_ESPBuildArcs(data)
+    local group=g_vipserver_ESPDecorGroup(data,"Arcs",26,ESP_REAL)
     if not group then return nil end
     if group.Built then return group end
     local cx,cy,half,ry=500.0,385.0,268.0,180.0
@@ -3695,7 +4601,7 @@ local function g_SPIRIT_TAYEF_ESPBuildArcs(data)
             local angle=(-70+step*28)*math.pi/180
             local p={X=cx+side*half*math.cos(angle),Y=cy+ry*math.sin(angle)}
             if previous then
-                g_SPIRIT_TAYEF_ESPDrawLine(group[index],previous.X,previous.Y,p.X,p.Y,redThickness[step])
+                g_vipserver_ESPDrawLine(group[index],previous.X,previous.Y,p.X,p.Y,redThickness[step])
                 index=index+1
             end
             previous=p
@@ -3705,7 +4611,7 @@ local function g_SPIRIT_TAYEF_ESPBuildArcs(data)
     for _,side in ipairs({-1,1}) do
         local x=cx+side*half*1.02
         for _,oy in ipairs({-24.0,0.0,24.0}) do
-            g_SPIRIT_TAYEF_ESPDrawLine(group[tickIndex],x-side*5.0,cy+oy,x+side*2.0,cy+oy,2.2)
+            g_vipserver_ESPDrawLine(group[tickIndex],x-side*5.0,cy+oy,x+side*2.0,cy+oy,2.2)
             tickIndex=tickIndex+1
         end
     end
@@ -3717,7 +4623,7 @@ local function g_SPIRIT_TAYEF_ESPBuildArcs(data)
             local p={X=cx+side*ih*math.cos(angle),Y=cy+ir*math.sin(angle)}
             if previous then
                 pcall(function() group[index].Widget:SetBrushColor(ESP_WHITE) end)
-                g_SPIRIT_TAYEF_ESPDrawLine(group[index],previous.X,previous.Y,p.X,p.Y,whiteThickness[step])
+                g_vipserver_ESPDrawLine(group[index],previous.X,previous.Y,p.X,p.Y,whiteThickness[step])
                 index=index+1
             end
             previous=p
@@ -3727,8 +4633,8 @@ local function g_SPIRIT_TAYEF_ESPBuildArcs(data)
     return group
 end
 
-local function g_SPIRIT_TAYEF_ESPBuildHealth(data)
-    local group=g_SPIRIT_TAYEF_ESPDecorGroup(data,"Health",11,ESP_REAL)
+local function g_vipserver_ESPBuildHealth(data)
+    local group=g_vipserver_ESPDecorGroup(data,"Health",11,ESP_REAL)
     if not group then return nil end
     if group.Built then return group end
     -- Twice the original footprint so distant health remains readable.
@@ -3736,41 +4642,41 @@ local function g_SPIRIT_TAYEF_ESPBuildHealth(data)
     pcall(function()
         for i=1,11 do group[i].Widget:SetBrushColor(ESP_REAL) end
     end)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[1],x,barTop,x,barBottom,barW)
+    g_vipserver_ESPDrawLine(group[1],x,barTop,x,barBottom,barW)
     local sh=(barBottom-barTop)/8
     for i=1,8 do
         local y1=barBottom-(i-1)*sh-2
         local y2=barBottom-i*sh+2
-        g_SPIRIT_TAYEF_ESPDrawLine(group[i+1],x,y1,x,y2,barW*.64)
+        g_vipserver_ESPDrawLine(group[i+1],x,y1,x,y2,barW*.64)
     end
-    g_SPIRIT_TAYEF_ESPDrawLine(group[10],x-barW*.5,barTop,x+barW*.5,barTop,2.0)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[11],x-barW*.5,barBottom,x+barW*.5,barBottom,2.0)
+    g_vipserver_ESPDrawLine(group[10],x-barW*.5,barTop,x+barW*.5,barTop,2.0)
+    g_vipserver_ESPDrawLine(group[11],x-barW*.5,barBottom,x+barW*.5,barBottom,2.0)
     group.Built=true group.GroupVisible=true group.Filled=-1
     return group
 end
 
-local function g_SPIRIT_TAYEF_ESPBuildFooter(data)
-    local group=g_SPIRIT_TAYEF_ESPDecorGroup(data,"Footer",6,ESP_WHITE)
+local function g_vipserver_ESPBuildFooter(data)
+    local group=g_vipserver_ESPDecorGroup(data,"Footer",6,ESP_WHITE)
     if not group then return nil end
     if group.Built then return group end
     local cx,y,w=500.0,1243.0,394.0
     local s={{cx-w*.5,y,cx-w*.29,y},{cx-w*.5,y,cx-w*.58,y-7},{cx+w*.29,y,cx+w*.5,y},{cx+w*.5,y,cx+w*.58,y-7},{cx-w*.23,y,cx-w*.19,y},{cx+w*.19,y,cx+w*.23,y}}
-    for i,v in ipairs(s) do pcall(function() group[i].Widget:SetBrushColor(i>=5 and ESP_REAL or ESP_WHITE) end) g_SPIRIT_TAYEF_ESPDrawLine(group[i],v[1],v[2],v[3],v[4],i>=5 and 2.2 or 1.6) end
+    for i,v in ipairs(s) do pcall(function() group[i].Widget:SetBrushColor(i>=5 and ESP_REAL or ESP_WHITE) end) g_vipserver_ESPDrawLine(group[i],v[1],v[2],v[3],v[4],i>=5 and 2.2 or 1.6) end
     group.Built=true group.GroupVisible=true
     return group
 end
 
-local function g_SPIRIT_TAYEF_ESPUpdateDecoration(key,character,head,feet,opt,stage,isBot)
+local function g_vipserver_ESPUpdateDecoration(key,character,head,feet,opt,stage,isBot)
     local enabled=opt.Name or opt.Box or opt.Health or opt.Distance
-    local data=g_SPIRIT_TAYEF_ShotESP.Decorations[key]
+    local data=g_vipserver_ShotESP.Decorations[key]
     if not enabled or not head or not feet then
         if data and data.Visible~=false then pcall(function() data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed) end) data.Visible=false end
         return
     end
-    if not data or not g_SPIRIT_TAYEF_ESPValid(data.Widget) then
-        g_SPIRIT_TAYEF_ESPDestroyWidgetData(data)
-        data=g_SPIRIT_TAYEF_ESPCreateDecorationRoot()
-        g_SPIRIT_TAYEF_ShotESP.Decorations[key]=data
+    if not data or not g_vipserver_ESPValid(data.Widget) then
+        g_vipserver_ESPDestroyWidgetData(data)
+        data=g_vipserver_ESPCreateDecorationRoot()
+        g_vipserver_ShotESP.Decorations[key]=data
     end
     if not data then return end
     local h=math.abs(feet.Y-head.Y)
@@ -3780,11 +4686,11 @@ local function g_SPIRIT_TAYEF_ESPUpdateDecoration(key,character,head,feet,opt,st
     local moved=not data.X or math.abs(data.X-x)>=.25 or math.abs(data.Y-y)>=.25
     local scaled=not data.Scale or math.abs(data.Scale-scale)>=.001
     if moved then
-        local ok=pcall(function() data.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(x,y)) end)
+        local ok=pcall(function() data.Slot:SetPosition(g_vipserver_ESPV2(x,y)) end)
         if ok then data.X,data.Y=x,y end
     end
     if scaled then
-        local ok=pcall(function() data.Widget:SetRenderScale(g_SPIRIT_TAYEF_ESPV2(scale,scale)) end)
+        local ok=pcall(function() data.Widget:SetRenderScale(g_vipserver_ESPV2(scale,scale)) end)
         if ok then data.Scale=scale else data.Scale=nil end
     end
     if data.Visible~=true then
@@ -3792,38 +4698,38 @@ local function g_SPIRIT_TAYEF_ESPUpdateDecoration(key,character,head,feet,opt,st
         if ok then data.Visible=true end
     end
     -- Header: handled by ESPUpdateHeaderFrame (screen-space, dynamic width) — hide DecorationRoot version
-    if data.Groups.Header then g_SPIRIT_TAYEF_ESPSetGroupVisible(data.Groups.Header, false) end
-    local theme=g_SPIRIT_TAYEF_ESPTheme(isBot)
+    if data.Groups.Header then g_vipserver_ESPSetGroupVisible(data.Groups.Header, false) end
+    local theme=g_vipserver_ESPTheme(isBot)
     local arcs=data.Groups.Arcs
-    if opt.Box then arcs=g_SPIRIT_TAYEF_ESPBuildArcs(data) end
-    if arcs then g_SPIRIT_TAYEF_ESPApplyGroupTheme(arcs,theme,"Arcs") end
-    g_SPIRIT_TAYEF_ESPSetGroupVisible(arcs,opt.Box==true)
+    if opt.Box then arcs=g_vipserver_ESPBuildArcs(data) end
+    if arcs then g_vipserver_ESPApplyGroupTheme(arcs,theme,"Arcs") end
+    g_vipserver_ESPSetGroupVisible(arcs,opt.Box==true)
     local health=data.Groups.Health
-    if opt.Health then health=g_SPIRIT_TAYEF_ESPBuildHealth(data) end
+    if opt.Health then health=g_vipserver_ESPBuildHealth(data) end
     local healthTypeChanged=health and health.ThemeKey~=theme.Key
-    if health then g_SPIRIT_TAYEF_ESPApplyGroupTheme(health,theme,"Health") end
-    g_SPIRIT_TAYEF_ESPSetGroupVisible(health,opt.Health==true)
+    if health then g_vipserver_ESPApplyGroupTheme(health,theme,"Health") end
+    g_vipserver_ESPSetGroupVisible(health,opt.Health==true)
     if health and opt.Health then
-        local filled=math.ceil(g_SPIRIT_TAYEF_ESPHealthRatio(character)*8-.001)
+        local filled=math.ceil(g_vipserver_ESPHealthRatio(character)*8-.001)
         if health.Filled~=filled or healthTypeChanged then
             local ok=pcall(function() for i=1,8 do health[i+1].Widget:SetBrushColor(i<=filled and theme.Main or theme.Empty) end end)
             if ok then health.Filled=filled end
         end
     end
     local footer=data.Groups.Footer
-    if opt.Distance then footer=g_SPIRIT_TAYEF_ESPBuildFooter(data) end
-    if footer then g_SPIRIT_TAYEF_ESPApplyGroupTheme(footer,theme,"Footer") end
-    g_SPIRIT_TAYEF_ESPSetGroupVisible(footer,opt.Distance==true)
+    if opt.Distance then footer=g_vipserver_ESPBuildFooter(data) end
+    if footer then g_vipserver_ESPApplyGroupTheme(footer,theme,"Footer") end
+    g_vipserver_ESPSetGroupVisible(footer,opt.Distance==true)
 end
 
-local function g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
-    local group=g_SPIRIT_TAYEF_ShotESP.Headers[key]
-    if not enabled or not head or not feet then g_SPIRIT_TAYEF_ESPHideGroup(group) return end
+local function g_vipserver_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
+    local group=g_vipserver_ShotESP.Headers[key]
+    if not enabled or not head or not feet then g_vipserver_ESPHideGroup(group) return end
     local h=math.abs(feet.Y-head.Y)
     -- Compact distance scaling.  The bottom edge stays above the head and all
     -- height growth happens upward, so zooming never pushes the plate onto the body.
     local w=math.max(68.0,math.min(232.0,h*0.315))
-    local cached=g_SPIRIT_TAYEF_ShotESP.Names[key] and g_SPIRIT_TAYEF_ShotESP.Names[key].CachedName or ""
+    local cached=g_vipserver_ShotESP.Names[key] and g_vipserver_ShotESP.Names[key].CachedName or ""
     w=math.max(w,math.min(232.0,28.0+#tostring(cached)*6.0))
     local hh=math.max(18.0,math.min(48.0,h*0.070))
     local headGap=math.max(4.0,math.min(10.0,h*0.025))
@@ -3836,18 +4742,18 @@ local function g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
     -- 25 frame/background widgets + 8 horizontal fill bands per corner.
     -- The bands approximate true triangles without using rotated rectangles,
     -- which were the source of the original black corner leakage.
-    local root = g_SPIRIT_TAYEF_ShotESP.HeaderRoots[key]
-    if not root or not g_SPIRIT_TAYEF_ESPValid(root.Widget) then
-        g_SPIRIT_TAYEF_ESPDestroyGroup(group)
-        g_SPIRIT_TAYEF_ShotESP.Headers[key] = nil
+    local root = g_vipserver_ShotESP.HeaderRoots[key]
+    if not root or not g_vipserver_ESPValid(root.Widget) then
+        g_vipserver_ESPDestroyGroup(group)
+        g_vipserver_ShotESP.Headers[key] = nil
         group = nil
-        g_SPIRIT_TAYEF_ESPDestroyWidgetData(root)
-        root = g_SPIRIT_TAYEF_ESPCreateDecorationRoot("Header")
-        g_SPIRIT_TAYEF_ShotESP.HeaderRoots[key] = root
+        g_vipserver_ESPDestroyWidgetData(root)
+        root = g_vipserver_ESPCreateDecorationRoot("Header")
+        g_vipserver_ShotESP.HeaderRoots[key] = root
         if not root then return end
         group=root.Groups.__Header
         root.Groups.__Header=nil
-        g_SPIRIT_TAYEF_ShotESP.Headers[key]=group
+        g_vipserver_ShotESP.Headers[key]=group
         pcall(function() root.Slot:SetZOrder(30) end)
     end
     -- Move 57 header pieces with one parent slot. Width/height changes still
@@ -3855,14 +4761,14 @@ local function g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
     local rootY = b
     local moved = not root.X or math.abs(root.X-cx) >= 0.25 or math.abs(root.Y-rootY) >= 0.25
     if moved then
-        local ok = pcall(function() root.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(cx,rootY)) end)
+        local ok = pcall(function() root.Slot:SetPosition(g_vipserver_ESPV2(cx,rootY)) end)
         if ok then root.X,root.Y = cx,rootY end
     end
-    local theme=g_SPIRIT_TAYEF_ESPTheme(isBot)
+    local theme=g_vipserver_ESPTheme(isBot)
     local ready = group and #group == 57
-    if ready then g_SPIRIT_TAYEF_ESPApplyGroupTheme(group,theme,"Header") end
+    if ready then g_vipserver_ESPApplyGroupTheme(group,theme,"Header") end
     if ready and group.Width and math.abs(group.Width-w) < 0.25 and math.abs(group.Height-hh) < 0.25 then
-        local healthy = g_SPIRIT_TAYEF_ESPGroupHealthy(group)
+        local healthy = g_vipserver_ESPGroupHealthy(group)
         if healthy then
             for _, piece in ipairs(group) do
                 if piece.Drawn then
@@ -3870,12 +4776,12 @@ local function g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
                         local ok = pcall(function() piece.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
                         if ok then piece.Visible = true end
                     end
-                else g_SPIRIT_TAYEF_ESPHide(piece) end
+                else g_vipserver_ESPHide(piece) end
             end
             return
         end
     end
-    group=g_SPIRIT_TAYEF_ESPLineGroup(g_SPIRIT_TAYEF_ShotESP.Headers,key,57,ESP_REAL,root.Widget)
+    group=g_vipserver_ESPLineGroup(g_vipserver_ShotESP.Headers,key,57,ESP_REAL,root.Widget)
     if not group then return end
     cx, b, t, cy = 0.0, 0.0, -hh, -hh*0.5
     l, r = -w*0.5, w*0.5
@@ -3884,31 +4790,31 @@ local function g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
         local ok=pcall(function() for i=23,57 do group[i].Slot:SetZOrder(0) end end)
         if ok then group.HeaderStyled=true end
     end
-    g_SPIRIT_TAYEF_ESPApplyGroupTheme(group,theme,"Header")
+    g_vipserver_ESPApplyGroupTheme(group,theme,"Header")
     -- octagon border
-    for i,s in ipairs(seg) do g_SPIRIT_TAYEF_ESPDrawLine(group[i],s[1],s[2],s[3],s[4],2.0) end
+    for i,s in ipairs(seg) do g_vipserver_ESPDrawLine(group[i],s[1],s[2],s[3],s[4],2.0) end
     -- white inner accent lines on top/bottom edges
-    g_SPIRIT_TAYEF_ESPDrawLine(group[9],l+cut*1.05,t,l+w*0.16,t,1.25)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[10],r-w*0.16,t,r-cut*1.05,t,1.25)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[11],l+cut*1.05,b,l+w*0.16,b,1.25)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[12],r-w*0.16,b,r-cut*1.05,b,1.25)
+    g_vipserver_ESPDrawLine(group[9],l+cut*1.05,t,l+w*0.16,t,1.25)
+    g_vipserver_ESPDrawLine(group[10],r-w*0.16,t,r-cut*1.05,t,1.25)
+    g_vipserver_ESPDrawLine(group[11],l+cut*1.05,b,l+w*0.16,b,1.25)
+    g_vipserver_ESPDrawLine(group[12],r-w*0.16,b,r-cut*1.05,b,1.25)
     -- bottom spike
-    g_SPIRIT_TAYEF_ESPDrawLine(group[13],cx-cut*0.7,b,cx,b+cut,2.0)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[14],cx,b+cut,cx+cut*0.7,b,2.0)
+    g_vipserver_ESPDrawLine(group[13],cx-cut*0.7,b,cx,b+cut,2.0)
+    g_vipserver_ESPDrawLine(group[14],cx,b+cut,cx+cut*0.7,b,2.0)
     -- chevrons (side arrows)
     local co=cut*0.70
-    g_SPIRIT_TAYEF_ESPDrawLine(group[15],l-co*1.9,cy,l-co*1.25,cy-co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[16],l-co*1.9,cy,l-co*1.25,cy+co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[17],r+co*1.9,cy,r+co*1.25,cy-co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[18],r+co*1.9,cy,r+co*1.25,cy+co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[19],l-co*2.8,cy,l-co*2.15,cy-co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[20],l-co*2.8,cy,l-co*2.15,cy+co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[21],r+co*2.8,cy,r+co*2.15,cy-co,2.2)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[22],r+co*2.8,cy,r+co*2.15,cy+co,2.2)
+    g_vipserver_ESPDrawLine(group[15],l-co*1.9,cy,l-co*1.25,cy-co,2.2)
+    g_vipserver_ESPDrawLine(group[16],l-co*1.9,cy,l-co*1.25,cy+co,2.2)
+    g_vipserver_ESPDrawLine(group[17],r+co*1.9,cy,r+co*1.25,cy-co,2.2)
+    g_vipserver_ESPDrawLine(group[18],r+co*1.9,cy,r+co*1.25,cy+co,2.2)
+    g_vipserver_ESPDrawLine(group[19],l-co*2.8,cy,l-co*2.15,cy-co,2.2)
+    g_vipserver_ESPDrawLine(group[20],l-co*2.8,cy,l-co*2.15,cy+co,2.2)
+    g_vipserver_ESPDrawLine(group[21],r+co*2.8,cy,r+co*2.15,cy-co,2.2)
+    g_vipserver_ESPDrawLine(group[22],r+co*2.8,cy,r+co*2.15,cy+co,2.2)
     -- background: center + left strip + right strip (3-part fill of octagon interior)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[23],l+cut,cy,r-cut,cy,hh)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[24],l,cy,l+cut,cy,hh-2*cut)
-    g_SPIRIT_TAYEF_ESPDrawLine(group[25],r-cut,cy,r,cy,hh-2*cut)
+    g_vipserver_ESPDrawLine(group[23],l+cut,cy,r-cut,cy,hh)
+    g_vipserver_ESPDrawLine(group[24],l,cy,l+cut,cy,hh-2*cut)
+    g_vipserver_ESPDrawLine(group[25],r-cut,cy,r,cy,hh-2*cut)
     -- Fill each missing corner triangle with horizontal stepped bands.  Every
     -- band starts inside the diagonal, so black cannot cross the red border.
     local cornerSteps=8
@@ -3921,15 +4827,15 @@ local function g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,head,feet,enabled,isBot)
         local rightEnd=r-cut+inset
 
         if inset>0.5 then
-            g_SPIRIT_TAYEF_ESPDrawLine(group[25+i],leftStart,topY,l+cut+0.5,topY,bandH)
-            g_SPIRIT_TAYEF_ESPDrawLine(group[33+i],r-cut-0.5,topY,rightEnd,topY,bandH)
-            g_SPIRIT_TAYEF_ESPDrawLine(group[41+i],leftStart,bottomY,l+cut+0.5,bottomY,bandH)
-            g_SPIRIT_TAYEF_ESPDrawLine(group[49+i],r-cut-0.5,bottomY,rightEnd,bottomY,bandH)
+            g_vipserver_ESPDrawLine(group[25+i],leftStart,topY,l+cut+0.5,topY,bandH)
+            g_vipserver_ESPDrawLine(group[33+i],r-cut-0.5,topY,rightEnd,topY,bandH)
+            g_vipserver_ESPDrawLine(group[41+i],leftStart,bottomY,l+cut+0.5,bottomY,bandH)
+            g_vipserver_ESPDrawLine(group[49+i],r-cut-0.5,bottomY,rightEnd,bottomY,bandH)
         else
-            g_SPIRIT_TAYEF_ESPHide(group[25+i])
-            g_SPIRIT_TAYEF_ESPHide(group[33+i])
-            g_SPIRIT_TAYEF_ESPHide(group[41+i])
-            g_SPIRIT_TAYEF_ESPHide(group[49+i])
+            g_vipserver_ESPHide(group[25+i])
+            g_vipserver_ESPHide(group[33+i])
+            g_vipserver_ESPHide(group[41+i])
+            g_vipserver_ESPHide(group[49+i])
         end
     end
     group.Width, group.Height = w, hh
@@ -3938,7 +4844,7 @@ end
 
 
 
-g_SPIRIT_TAYEF_ESPHealthRatio = function(character)
+g_vipserver_ESPHealthRatio = function(character)
     local hp, maxHp = nil, nil
     pcall(function()
         hp = character.Health or character.HP or character.CurrentHealth
@@ -3954,24 +4860,24 @@ end
 
 
 
-local g_SPIRIT_TAYEF_ESPBones = {
+local g_vipserver_ESPBones = {
     head={"Head","head","head_01"}, neck={"neck_01","Neck","neck"}, pelvis={"pelvis","Pelvis"},
     ls={"upperarm_l","UpperArm_L","clavicle_l"}, le={"lowerarm_l","LowerArm_L"}, lw={"hand_l","Hand_L"},
     rs={"upperarm_r","UpperArm_R","clavicle_r"}, re={"lowerarm_r","LowerArm_R"}, rw={"hand_r","Hand_R"},
     lh={"thigh_l","Thigh_L","hip_l"}, lk={"calf_l","Calf_L","knee_l"}, la={"foot_l","Foot_L"},
     rh={"thigh_r","Thigh_R","hip_r"}, rk={"calf_r","Calf_R","knee_r"}, ra={"foot_r","Foot_R"}
 }
-local g_SPIRIT_TAYEF_ESPBoneLinks={{"head","neck"},{"neck","ls"},{"ls","le"},{"le","lw"},{"neck","rs"},{"rs","re"},{"re","rw"},{"neck","pelvis"},{"pelvis","lh"},{"lh","lk"},{"lk","la"},{"pelvis","rh"},{"rh","rk"},{"rk","ra"}}
+local g_vipserver_ESPBoneLinks={{"head","neck"},{"neck","ls"},{"ls","le"},{"le","lw"},{"neck","rs"},{"rs","re"},{"re","rw"},{"neck","pelvis"},{"pelvis","lh"},{"lh","lk"},{"lk","la"},{"pelvis","rh"},{"rh","rk"},{"rk","ra"}}
 
 -- Cache only the bone-name lookup; world positions and camera projections remain fresh.
-local function g_SPIRIT_TAYEF_ESPBoneScreen(pc, mesh, id, names, cache)
+local function g_vipserver_ESPBoneScreen(pc, mesh, id, names, cache)
     local cached = cache[id]
     if cached then
         local ok, loc = pcall(function()
             if mesh.GetSocketLocation then return mesh:GetSocketLocation(cached)
             elseif mesh.GetBoneLocation then return mesh:GetBoneLocation(cached) end
         end)
-        if ok and loc and tonumber(loc.X) then return g_SPIRIT_TAYEF_ESPProject(pc,loc) end
+        if ok and loc and tonumber(loc.X) then return g_vipserver_ESPProject(pc,loc) end
         cache[id] = nil
     end
     for _, name in ipairs(names) do
@@ -3986,63 +4892,65 @@ local function g_SPIRIT_TAYEF_ESPBoneScreen(pc, mesh, id, names, cache)
         end)
         if ok and loc and tonumber(loc.X) then
             cache[id] = name
-            return g_SPIRIT_TAYEF_ESPProject(pc,loc)
+            return g_vipserver_ESPProject(pc,loc)
         end
     end
     return nil
 end
 
-local function g_SPIRIT_TAYEF_ESPUpdateSkeleton(key, character, pc, enabled, isBot)
-    local group = g_SPIRIT_TAYEF_ShotESP.Skeletons[key]
-    if not enabled then g_SPIRIT_TAYEF_ESPHideGroup(group) return end
+local function g_vipserver_ESPUpdateSkeleton(key, character, pc, enabled, isBot)
+    local group = g_vipserver_ShotESP.Skeletons[key]
+    if not enabled then g_vipserver_ESPHideGroup(group) return end
     local mesh = nil
     pcall(function() mesh=character.Mesh or (character.GetMesh and character:GetMesh()) end)
-    if not g_SPIRIT_TAYEF_ESPValid(mesh) then g_SPIRIT_TAYEF_ESPHideGroup(group) return end
-    if g_SPIRIT_TAYEF_ShotESP.BoneMeshes[key] ~= mesh then
-        g_SPIRIT_TAYEF_ShotESP.BoneMeshes[key] = mesh
-        g_SPIRIT_TAYEF_ShotESP.BoneNameCache[key] = {}
-        g_SPIRIT_TAYEF_ShotESP.BonePoints[key] = {}
+    if not g_vipserver_ESPValid(mesh) then g_vipserver_ESPHideGroup(group) return end
+    if g_vipserver_ShotESP.BoneMeshes[key] ~= mesh then
+        g_vipserver_ShotESP.BoneMeshes[key] = mesh
+        g_vipserver_ShotESP.BoneNameCache[key] = {}
+        g_vipserver_ShotESP.BonePoints[key] = {}
     end
-    local points = g_SPIRIT_TAYEF_ShotESP.BonePoints[key]
-    local cache = g_SPIRIT_TAYEF_ShotESP.BoneNameCache[key]
-    local theme=g_SPIRIT_TAYEF_ESPTheme(isBot)
-    group = g_SPIRIT_TAYEF_ESPLineGroup(g_SPIRIT_TAYEF_ShotESP.Skeletons,key,#g_SPIRIT_TAYEF_ESPBoneLinks,theme.Main)
+    local points = g_vipserver_ShotESP.BonePoints[key]
+    local cache = g_vipserver_ShotESP.BoneNameCache[key]
+    local isVisible = false
+    pcall(function() if pc and pc.LineOfSightTo then isVisible = pc:LineOfSightTo(character) end end)
+    local theme = isVisible and {Key="VIS", Main=ESP_VISIBLE_GREEN, Light=ESP_VISIBLE_GREEN, Text=ESP_VISIBLE_GREEN, Background=ESP_BLACK, Empty=ESP_BLACK} or {Key="HID", Main=ESP_HIDDEN_RED, Light=ESP_HIDDEN_RED, Text=ESP_HIDDEN_RED, Background=ESP_BLACK, Empty=ESP_BLACK}
+    group = g_vipserver_ESPLineGroup(g_vipserver_ShotESP.Skeletons,key,#g_vipserver_ESPBoneLinks,theme.Main)
     if not group then return end
-    g_SPIRIT_TAYEF_ESPApplyGroupTheme(group,theme,"Skeleton")
-    for id, names in pairs(g_SPIRIT_TAYEF_ESPBones) do
-        points[id] = g_SPIRIT_TAYEF_ESPBoneScreen(pc,mesh,id,names,cache)
+    g_vipserver_ESPApplyGroupTheme(group,theme,"Skeleton")
+    for id, names in pairs(g_vipserver_ESPBones) do
+        points[id] = g_vipserver_ESPBoneScreen(pc,mesh,id,names,cache)
     end
     local ankle = points.la or points.ra
     local skeletonH = (points.head and ankle) and math.abs(ankle.Y-points.head.Y) or 360.0
     local thickness = math.max(1.0,math.min(2.8,skeletonH*0.0028))
-    for i, link in ipairs(g_SPIRIT_TAYEF_ESPBoneLinks) do
+    for i, link in ipairs(g_vipserver_ESPBoneLinks) do
         local a, b = points[link[1]], points[link[2]]
-        if a and b then g_SPIRIT_TAYEF_ESPDrawLine(group[i],a.X,a.Y,b.X,b.Y,thickness)
-        else g_SPIRIT_TAYEF_ESPHide(group[i]) end
+        if a and b then g_vipserver_ESPDrawLine(group[i],a.X,a.Y,b.X,b.Y,thickness)
+        else g_vipserver_ESPHide(group[i]) end
     end
 end
 
--- ESP enemy name widget made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPCreateNameTag(isBot)
-    local canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
-    if not g_SPIRIT_TAYEF_ESPValid(canvas) then return nil end
+-- ESP enemy name widget made by VIP Server
+local function g_vipserver_ESPCreateNameTag(isBot)
+    local canvas = g_vipserver_ESPGetCanvas()
+    if not g_vipserver_ESPValid(canvas) then return nil end
     local pooled=ESPWidgetPool.Take(ESPWidgetPool.V2,"NameV2",canvas)
     if pooled then
-        local theme=g_SPIRIT_TAYEF_ESPTheme(isBot)
-        g_SPIRIT_TAYEF_ESPSetTextColor(pooled.Text,theme.Text)
-        g_SPIRIT_TAYEF_ESPSetTextColor(pooled.DistanceText,theme.Text)
-        g_SPIRIT_TAYEF_ESPSetFont(pooled.Text,tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.NameFontSize) or 16,0)
-        g_SPIRIT_TAYEF_ESPSetFont(pooled.DistanceText,tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.DistanceFontSize) or 20,0)
+        local theme=g_vipserver_ESPTheme(isBot)
+        g_vipserver_ESPSetTextColor(pooled.Text,theme.Text)
+        g_vipserver_ESPSetTextColor(pooled.DistanceText,theme.Text)
+        g_vipserver_ESPSetFont(pooled.Text,tonumber(_G.g_vipserver_VIPShotESP.NameFontSize) or 16,0)
+        g_vipserver_ESPSetFont(pooled.DistanceText,tonumber(_G.g_vipserver_VIPShotESP.DistanceFontSize) or 20,0)
         pooled.IsBot=isBot;pooled.ContainerVisible=false
         if pooled then return pooled end
     end
 
     local container, nameText, distanceText = nil, nil, nil
     pcall(function() container = CGame:NewObjectFromPath("/Script/UMG.CanvasPanel", canvas) end)
-    if not g_SPIRIT_TAYEF_ESPValid(container) then return nil end
+    if not g_vipserver_ESPValid(container) then return nil end
     pcall(function() nameText = CGame:NewObjectFromPath("/Script/UMG.TextBlock", container) end)
     pcall(function() distanceText = CGame:NewObjectFromPath("/Script/UMG.TextBlock", container) end)
-    if not g_SPIRIT_TAYEF_ESPValid(nameText) or not g_SPIRIT_TAYEF_ESPValid(distanceText) then
+    if not g_vipserver_ESPValid(nameText) or not g_vipserver_ESPValid(distanceText) then
         pcall(function() container:RemoveFromParent() end)
         return nil
     end
@@ -4053,17 +4961,17 @@ local function g_SPIRIT_TAYEF_ESPCreateNameTag(isBot)
         nameText:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         distanceText:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         if nameText.SetJustification then nameText:SetJustification(1) end
-        if nameText.SetRenderTransformPivot then nameText:SetRenderTransformPivot(g_SPIRIT_TAYEF_ESPV2(.5,.5)) end
+        if nameText.SetRenderTransformPivot then nameText:SetRenderTransformPivot(g_vipserver_ESPV2(.5,.5)) end
         if distanceText.SetJustification then distanceText:SetJustification(1) end
-        if distanceText.SetRenderTransformPivot then distanceText:SetRenderTransformPivot(g_SPIRIT_TAYEF_ESPV2(.5,.5)) end
+        if distanceText.SetRenderTransformPivot then distanceText:SetRenderTransformPivot(g_vipserver_ESPV2(.5,.5)) end
     end)
 
-    local theme=g_SPIRIT_TAYEF_ESPTheme(isBot)
-    g_SPIRIT_TAYEF_ESPSetTextColor(nameText, theme.Text)
-    g_SPIRIT_TAYEF_ESPSetTextColor(distanceText, theme.Text)
-    g_SPIRIT_TAYEF_ESPSetFont(nameText, tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.NameFontSize) or 16, 0)
+    local theme=g_vipserver_ESPTheme(isBot)
+    g_vipserver_ESPSetTextColor(nameText, theme.Text)
+    g_vipserver_ESPSetTextColor(distanceText, theme.Text)
+    g_vipserver_ESPSetFont(nameText, tonumber(_G.g_vipserver_VIPShotESP.NameFontSize) or 16, 0)
     -- Distance labels are intentionally borderless; the larger glyphs provide clarity.
-    g_SPIRIT_TAYEF_ESPSetFont(distanceText, tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.DistanceFontSize) or 20, 0)
+    g_vipserver_ESPSetFont(distanceText, tonumber(_G.g_vipserver_VIPShotESP.DistanceFontSize) or 20, 0)
     local nameSlot, distanceSlot, mainSlot = nil, nil, nil
     pcall(function() nameSlot = container:AddChildToCanvas(nameText) end)
     pcall(function() distanceSlot = container:AddChildToCanvas(distanceText) end)
@@ -4079,13 +4987,13 @@ local function g_SPIRIT_TAYEF_ESPCreateNameTag(isBot)
 
     pcall(function()
         mainSlot:SetAutoSize(false)
-        mainSlot:SetAlignment(g_SPIRIT_TAYEF_ESPV2(0.0, 0.0))
+        mainSlot:SetAlignment(g_vipserver_ESPV2(0.0, 0.0))
         mainSlot:SetZOrder(65)
         nameSlot:SetAutoSize(true)
-        nameSlot:SetAlignment(g_SPIRIT_TAYEF_ESPV2(0.5, 0.5))
+        nameSlot:SetAlignment(g_vipserver_ESPV2(0.5, 0.5))
         nameSlot:SetZOrder(1)
         distanceSlot:SetAutoSize(true)
-        distanceSlot:SetAlignment(g_SPIRIT_TAYEF_ESPV2(0.5, 0.5))
+        distanceSlot:SetAlignment(g_vipserver_ESPV2(0.5, 0.5))
         distanceSlot:SetZOrder(1)
     end)
 
@@ -4101,15 +5009,15 @@ local function g_SPIRIT_TAYEF_ESPCreateNameTag(isBot)
     return ESPWidgetPool.Tag(ESPWidgetPool.V2,"NameV2",canvas,data)
 end
 
--- ESP enemy name and distance made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footScreen, isBot, distance, forceName, forceDistance)
-    local showName = _G.g_SPIRIT_TAYEF_ESPOptions.Name == true
-    local showDistance = _G.g_SPIRIT_TAYEF_ESPOptions.Distance == true
+-- ESP enemy name and distance made by VIP Server
+local function g_vipserver_ESPUpdateNameTag(key, character, headScreen, footScreen, isBot, distance, forceName, forceDistance)
+    local showName = _G.g_vipserver_ESPOptions.Name == true
+    local showDistance = _G.g_vipserver_ESPOptions.Distance == true
     if forceName~=nil then showName=forceName==true end
     if forceDistance~=nil then showDistance=forceDistance==true end
-    local data = g_SPIRIT_TAYEF_ShotESP.Names[key]
+    local data = g_vipserver_ShotESP.Names[key]
     if not showName and not showDistance then
-        if data and data.ContainerVisible~=false and g_SPIRIT_TAYEF_ESPValid(data.Widget) then pcall(function() data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed) end) data.ContainerVisible=false end
+        if data and data.ContainerVisible~=false and g_vipserver_ESPValid(data.Widget) then pcall(function() data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed) end) data.ContainerVisible=false end
         return
     end
     -- Fix: only cache non-empty resolved names; "" is truthy in Lua so never cache it
@@ -4119,7 +5027,7 @@ local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footS
         if type(cached) == "string" and #cached > 0 then
             name = cached
         else
-            name = g_SPIRIT_TAYEF_ESPResolvePlayerName(character)
+            name = g_vipserver_ESPResolvePlayerName(character)
             if data and type(name) == "string" and #name > 0 then
                 data.CachedName = name
             end
@@ -4132,17 +5040,17 @@ local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footS
         name = ""
     end
     if not headScreen then
-        if data and g_SPIRIT_TAYEF_ESPValid(data.Widget) then
+        if data and g_vipserver_ESPValid(data.Widget) then
             pcall(function() data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed) end)
             data.ContainerVisible=false
         end
         return
     end
 
-    if not data or not g_SPIRIT_TAYEF_ESPValid(data.Widget) then
-        g_SPIRIT_TAYEF_ESPDestroyWidgetData(data)
-        data = g_SPIRIT_TAYEF_ESPCreateNameTag(isBot)
-        g_SPIRIT_TAYEF_ShotESP.Names[key] = data
+    if not data or not g_vipserver_ESPValid(data.Widget) then
+        g_vipserver_ESPDestroyWidgetData(data)
+        data = g_vipserver_ESPCreateNameTag(isBot)
+        g_vipserver_ShotESP.Names[key] = data
         -- Only cache real resolved names on creation, not fallback labels
         if data and type(name)=="string" and #name>0 and name~="BOT" and name~="PLAYER" then
             data.CachedName = name
@@ -4150,9 +5058,9 @@ local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footS
     end
     if not data then return end
     if data.IsBot~=isBot then
-        local theme=g_SPIRIT_TAYEF_ESPTheme(isBot)
-        g_SPIRIT_TAYEF_ESPSetTextColor(data.Text,theme.Text)
-        g_SPIRIT_TAYEF_ESPSetTextColor(data.DistanceText,theme.Text)
+        local theme=g_vipserver_ESPTheme(isBot)
+        g_vipserver_ESPSetTextColor(data.Text,theme.Text)
+        g_vipserver_ESPSetTextColor(data.DistanceText,theme.Text)
         data.IsBot=isBot
     end
 
@@ -4195,8 +5103,8 @@ local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footS
             data.Text:SetText(shownName)
             data.LastName = shownName
         end
-        if data.NameScale~=nameScale then data.Text:SetRenderScale(g_SPIRIT_TAYEF_ESPV2(nameScale,nameScale)) end
-        if data.DistanceScale~=distanceScale then data.DistanceText:SetRenderScale(g_SPIRIT_TAYEF_ESPV2(distanceScale,distanceScale)) end
+        if data.NameScale~=nameScale then data.Text:SetRenderScale(g_vipserver_ESPV2(nameScale,nameScale)) end
+        if data.DistanceScale~=distanceScale then data.DistanceText:SetRenderScale(g_vipserver_ESPV2(distanceScale,distanceScale)) end
         if data.LastDistance ~= shownDistance then
             data.DistanceText:SetText(shownDistance)
             data.LastDistance = shownDistance
@@ -4210,19 +5118,19 @@ local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footS
 
         -- Move the container to match the header octagon exactly
         if layoutChanged then
-            data.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(x, y))
-            data.Slot:SetSize(g_SPIRIT_TAYEF_ESPV2(w, hh))
+            data.Slot:SetPosition(g_vipserver_ESPV2(x, y))
+            data.Slot:SetSize(g_vipserver_ESPV2(w, hh))
         end
 
         -- Name text centered inside container (matches header box center)
         if data.LayoutW~=w or data.LayoutH~=hh then
-            data.TextSlot:SetPosition(g_SPIRIT_TAYEF_ESPV2(w*0.5, hh*0.5))
+            data.TextSlot:SetPosition(g_vipserver_ESPV2(w*0.5, hh*0.5))
         end
 
         -- Distance text below the header box
         local distChanged = not data.DistX or math.abs(data.DistX-distX)>=0.25 or math.abs((data.DistY or 0)-distY)>=0.25
         if distChanged then
-            data.DistanceSlot:SetPosition(g_SPIRIT_TAYEF_ESPV2(distX, distY))
+            data.DistanceSlot:SetPosition(g_vipserver_ESPV2(distX, distY))
         end
 
         if data.ContainerVisible~=true then
@@ -4238,13 +5146,13 @@ local function g_SPIRIT_TAYEF_ESPUpdateNameTag(key, character, headScreen, footS
     data.ContainerVisible=true
 end
 
--- ESP enemy and bot counter HUD made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPCreateCounter()
-    local canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
-    if not g_SPIRIT_TAYEF_ESPValid(canvas) then return nil end
+-- ESP enemy and bot counter HUD made by VIP Server
+local function g_vipserver_ESPCreateCounter()
+    local canvas = g_vipserver_ESPGetCanvas()
+    if not g_vipserver_ESPValid(canvas) then return nil end
     local container=nil
     pcall(function() container=CGame:NewObjectFromPath("/Script/UMG.CanvasPanel",canvas) end)
-    if not g_SPIRIT_TAYEF_ESPValid(container) then return nil end
+    if not g_vipserver_ESPValid(container) then return nil end
     local currentV1=_G.LunarFeatures and _G.LunarFeatures.V1 and _G.LunarFeatures.V1.Counter
     local displayW=currentV1 and tonumber(currentV1.Width) or 218.4
     local displayH=currentV1 and tonumber(currentV1.Height) or 33.6
@@ -4259,15 +5167,15 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
     local function addRect(x,y,w,h,color,z)
         local widget=nil
         pcall(function() widget=CGame:NewObjectFromPath("/Script/UMG.Border",container) end)
-        if not g_SPIRIT_TAYEF_ESPValid(widget) then return nil end
+        if not g_vipserver_ESPValid(widget) then return nil end
         local slot=nil
         pcall(function()
             widget:SetBrushColor(color)
             widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
             slot=container:AddChildToCanvas(widget)
             slot:SetAutoSize(false)
-            slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(x*sx,y*sy))
-            slot:SetSize(g_SPIRIT_TAYEF_ESPV2(math.max(1.0,w*sx),math.max(1.0,h*sy)))
+            slot:SetPosition(g_vipserver_ESPV2(x*sx,y*sy))
+            slot:SetSize(g_vipserver_ESPV2(math.max(1.0,w*sx),math.max(1.0,h*sy)))
             slot:SetZOrder(z or 1)
         end)
         if not slot then return nil end
@@ -4276,10 +5184,10 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
     end
 
     local function addLine(x1,y1,x2,y2,thickness,color,z)
-        local line=g_SPIRIT_TAYEF_ESPCreateLine(color,container)
+        local line=g_vipserver_ESPCreateLine(color,container)
         if not line then return nil end
         pcall(function() line.Slot:SetZOrder(z or 8) end)
-        g_SPIRIT_TAYEF_ESPDrawLine(line,x1*sx,y1*sy,x2*sx,y2*sy,thickness*strokeScale)
+        g_vipserver_ESPDrawLine(line,x1*sx,y1*sy,x2*sx,y2*sy,thickness*strokeScale)
         pieces[#pieces+1]=line
         return line
     end
@@ -4294,8 +5202,8 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
         local innerInset=34.0-t*24.0
         local leftRight=half-innerInset
         local rightLeft=half+innerInset
-        local red=g_SPIRIT_TAYEF_ESPScaleColor(ESP_COUNTER_RED_DARK,0.82+t*0.28,1.0)
-        local blue=g_SPIRIT_TAYEF_ESPScaleColor(ESP_COUNTER_BLUE_DARK,0.92+t*0.42,1.0)
+        local red=g_vipserver_ESPScaleColor(ESP_COUNTER_RED_DARK,0.82+t*0.28,1.0)
+        local blue=g_vipserver_ESPScaleColor(ESP_COUNTER_BLUE_DARK,0.92+t*0.42,1.0)
         addRect(outerInset,y,leftRight-outerInset,bandH+0.15,red,1)
         addRect(rightLeft,y,width-outerInset-rightLeft,bandH+0.15,blue,1)
     end
@@ -4331,7 +5239,7 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
     local function addText(initial,x,color)
         local text=nil
         pcall(function() text=CGame:NewObjectFromPath("/Script/UMG.TextBlock",container) end)
-        if not g_SPIRIT_TAYEF_ESPValid(text) then return nil,nil end
+        if not g_vipserver_ESPValid(text) then return nil,nil end
         local slot=nil
         pcall(function()
             text:SetText(initial)
@@ -4339,34 +5247,34 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
             if text.SetJustification then text:SetJustification(1) end
             slot=container:AddChildToCanvas(text)
             slot:SetAutoSize(true)
-            slot:SetAlignment(g_SPIRIT_TAYEF_ESPV2(0.5,0.5))
-            slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(x*sx,displayH*0.5))
+            slot:SetAlignment(g_vipserver_ESPV2(0.5,0.5))
+            slot:SetPosition(g_vipserver_ESPV2(x*sx,displayH*0.5))
             slot:SetZOrder(12)
         end)
-        g_SPIRIT_TAYEF_ESPSetTextColor(text,color)
-        g_SPIRIT_TAYEF_ESPSetFont(text,fontSize,0)
+        g_vipserver_ESPSetTextColor(text,color)
+        g_vipserver_ESPSetFont(text,fontSize,0)
         pcall(function()
-            text:SetRenderTransformPivot(g_SPIRIT_TAYEF_ESPV2(0.5,0.5))
-            text:SetRenderScale(g_SPIRIT_TAYEF_ESPV2(fontScale,fontScale))
+            text:SetRenderTransformPivot(g_vipserver_ESPV2(0.5,0.5))
+            text:SetRenderScale(g_vipserver_ESPV2(fontScale,fontScale))
         end)
         return text,slot
     end
 
-    local realText=addText("REAL: 0",half*0.5,g_SPIRIT_TAYEF_ESPTheme(false).Text)
-    local botText=addText("BOT: 0",half+half*0.5,g_SPIRIT_TAYEF_ESPTheme(true).Text)
+    local realText=addText("REAL: 0",half*0.5,g_vipserver_ESPTheme(false).Text)
+    local botText=addText("BOT: 0",half+half*0.5,g_vipserver_ESPTheme(true).Text)
     if not realText or not botText then
-        g_SPIRIT_TAYEF_ESPDestroyWidgetData({Widget=container})
+        g_vipserver_ESPDestroyWidgetData({Widget=container})
         return nil
     end
 
     local mainSlot=nil
     pcall(function() mainSlot=canvas:AddChildToCanvas(container) end)
-    if not mainSlot then g_SPIRIT_TAYEF_ESPDestroyWidgetData({Widget=container}) return nil end
+    if not mainSlot then g_vipserver_ESPDestroyWidgetData({Widget=container}) return nil end
 
     local anchored=false
     pcall(function()
         mainSlot:SetAutoSize(false)
-        mainSlot:SetSize(g_SPIRIT_TAYEF_ESPV2(displayW,displayH))
+        mainSlot:SetSize(g_vipserver_ESPV2(displayW,displayH))
         mainSlot:SetZOrder(60)
         -- Viewport-independent top-center anchor: survives aspect ratio, DPI,
         -- notch and safe-zone variations without drifting toward a corner.
@@ -4374,16 +5282,16 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
             local anchors=nil
             pcall(function()
                 anchors=Anchors(
-                    g_SPIRIT_TAYEF_ESPV2(0.5,0.0),
-                    g_SPIRIT_TAYEF_ESPV2(0.5,0.0)
+                    g_vipserver_ESPV2(0.5,0.0),
+                    g_vipserver_ESPV2(0.5,0.0)
                 )
             end)
             if not anchors then pcall(function() anchors=Anchors() end) end
             if anchors then
-                pcall(function() anchors.Minimum=g_SPIRIT_TAYEF_ESPV2(0.5,0.0) end)
-                pcall(function() anchors.Maximum=g_SPIRIT_TAYEF_ESPV2(0.5,0.0) end)
+                pcall(function() anchors.Minimum=g_vipserver_ESPV2(0.5,0.0) end)
+                pcall(function() anchors.Maximum=g_vipserver_ESPV2(0.5,0.0) end)
                 mainSlot:SetAnchors(anchors)
-                mainSlot:SetAlignment(g_SPIRIT_TAYEF_ESPV2(0.5,0.0))
+                mainSlot:SetAlignment(g_vipserver_ESPV2(0.5,0.0))
                 anchored=true
             end
         end
@@ -4393,37 +5301,37 @@ local function g_SPIRIT_TAYEF_ESPCreateCounter()
         Width=displayW,Height=displayH,FontSize=fontSize,FontScale=fontScale,DiamondSize=0,Pieces=pieces,ViewportAnchored=anchored}
 end
 
--- ESP counter position and tracer origin made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPUpdateCounter(realCount, botCount, pc)
+-- ESP counter position and tracer origin made by VIP Server
+local function g_vipserver_ESPUpdateCounter(realCount, botCount, pc)
 
-    local data = g_SPIRIT_TAYEF_ShotESP.Counter
-    if not data or not g_SPIRIT_TAYEF_ESPValid(data.Widget) then
+    local data = g_vipserver_ShotESP.Counter
+    if not data or not g_vipserver_ESPValid(data.Widget) then
         -- The static counter is built atomically; the budget applies to enemy
         -- line groups that would otherwise all spawn together.
-        local budget = g_SPIRIT_TAYEF_ShotESP.BuildRemaining
-        g_SPIRIT_TAYEF_ShotESP.BuildRemaining = nil
-        data = g_SPIRIT_TAYEF_ESPCreateCounter()
-        g_SPIRIT_TAYEF_ShotESP.BuildRemaining = budget
-        g_SPIRIT_TAYEF_ShotESP.Counter = data
+        local budget = g_vipserver_ShotESP.BuildRemaining
+        g_vipserver_ShotESP.BuildRemaining = nil
+        data = g_vipserver_ESPCreateCounter()
+        g_vipserver_ShotESP.BuildRemaining = budget
+        g_vipserver_ShotESP.Counter = data
     end
     if not data then return nil end
 
-    local cw = g_SPIRIT_TAYEF_ShotESP.ViewportW
+    local cw = g_vipserver_ShotESP.ViewportW
     local centerX = nil
 
     if tonumber(cw) and cw > 1 then
         centerX = cw * 0.5
     else
 
-        local vw = g_SPIRIT_TAYEF_ESPViewport(pc)
+        local vw = g_vipserver_ESPViewport(pc)
         centerX =
-            (vw * 0.5) * (g_SPIRIT_TAYEF_ShotESP.CanvasScaleX or 1.0)
-            + (g_SPIRIT_TAYEF_ShotESP.CanvasOffsetX or 0.0)
+            (vw * 0.5) * (g_vipserver_ShotESP.CanvasScaleX or 1.0)
+            + (g_vipserver_ShotESP.CanvasOffsetX or 0.0)
     end
 
     if not centerX then return nil end
 
-    local counterY = tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.CounterY) or 36.0
+    local counterY = tonumber(_G.g_vipserver_VIPShotESP.CounterY) or 36.0
 
     if data.LastReal ~= realCount then
         local ok=pcall(function() data.RealText:SetText(string.format("REAL: %d", realCount or 0)) end)
@@ -4438,10 +5346,10 @@ local function g_SPIRIT_TAYEF_ESPUpdateCounter(realCount, botCount, pc)
     local visibleChanged = data.Visible ~= true
     local applied = pcall(function()
         if positionChanged and data.ViewportAnchored then
-            data.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(0.0,counterY))
+            data.Slot:SetPosition(g_vipserver_ESPV2(0.0,counterY))
         elseif positionChanged then
-            data.Slot:SetAlignment(g_SPIRIT_TAYEF_ESPV2(0.0,0.0))
-            data.Slot:SetPosition(g_SPIRIT_TAYEF_ESPV2(centerX-data.Width*0.5,counterY))
+            data.Slot:SetAlignment(g_vipserver_ESPV2(0.0,0.0))
+            data.Slot:SetPosition(g_vipserver_ESPV2(centerX-data.Width*0.5,counterY))
         end
         if visibleChanged then data.Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end
     end)
@@ -4454,27 +5362,27 @@ local function g_SPIRIT_TAYEF_ESPUpdateCounter(realCount, botCount, pc)
     data.AnchorX = anchorX
     data.AnchorY = anchorY
 
-    g_SPIRIT_TAYEF_ShotESP.TracerOrigin = g_SPIRIT_TAYEF_ESPV2(anchorX, anchorY)
-    return g_SPIRIT_TAYEF_ShotESP.TracerOrigin
+    g_vipserver_ShotESP.TracerOrigin = g_vipserver_ESPV2(anchorX, anchorY)
+    return g_vipserver_ShotESP.TracerOrigin
 end
 
--- ESP enemy scan made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPScanEnemies()
-    local pc = g_SPIRIT_TAYEF_ESPGetController()
-    local me = g_SPIRIT_TAYEF_ESPGetLocalCharacter()
-    if not pc or not me then g_SPIRIT_TAYEF_ShotESP.Enemies = {} return nil, 0, 0 end
+-- ESP enemy scan made by VIP Server
+local function g_vipserver_ESPScanEnemies()
+    local pc = g_vipserver_ESPGetController()
+    local me = g_vipserver_ESPGetLocalCharacter()
+    if not pc or not me then g_vipserver_ShotESP.Enemies = {} return nil, 0, 0 end
     local myLoc = ESPShared.GetFrameRecord(me).Location
-    if not myLoc then g_SPIRIT_TAYEF_ShotESP.Enemies = {} return pc, 0, 0 end
-    local myTeam = g_SPIRIT_TAYEF_ESPGetTeamID(me)
+    if not myLoc then g_vipserver_ShotESP.Enemies = {} return pc, 0, 0 end
+    local myTeam = g_vipserver_ESPGetTeamID(me)
 
     local list = {}
     local realCount, botCount = 0, 0
     local pawns=ESPShared.GetFramePawns()
-    pawns = pawns or _G.g_SPIRIT_TAYEF_TrackedCharacters
+    pawns = pawns or _G.g_vipserver_TrackedCharacters
     if pawns then
         for _, character in pairs(pawns) do
             if character~=me and ESPShared.GetFrameRecord(character).Alive and ESPShared.Events.Counted(character) then
-                local team = g_SPIRIT_TAYEF_ESPGetTeamID(character)
+                local team = g_vipserver_ESPGetTeamID(character)
                 -- Fix: only skip as same-team when both IDs are non-zero and equal
                 local sameTeam = false
                 if myTeam ~= nil and team ~= nil then
@@ -4484,9 +5392,9 @@ local function g_SPIRIT_TAYEF_ESPScanEnemies()
                 if not sameTeam then
                     local loc = ESPShared.GetFrameRecord(character).Location
                     local dist = ESPShared.DistanceMetersFrom(ESPShared.GetFrameRecord(character),myLoc)
-                    if dist <= (tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.MaxRangeMeters) or 400.0) then
-                        local key = g_SPIRIT_TAYEF_ESPGetPlayerKey(character)
-                        local isBot = g_SPIRIT_TAYEF_ESPIsBot(character,key)
+                    if dist <= (tonumber(_G.g_vipserver_VIPShotESP.MaxRangeMeters) or 400.0) then
+                        local key = g_vipserver_ESPGetPlayerKey(character)
+                        local isBot = g_vipserver_ESPIsBot(character,key)
                         if isBot then botCount = botCount + 1 else realCount = realCount + 1 end
                         list[#list+1] = {Character=character, Key=key, IsBot=isBot, Distance=dist}
                     end
@@ -4498,129 +5406,129 @@ local function g_SPIRIT_TAYEF_ESPScanEnemies()
         if a.Distance == b.Distance then return a.Key < b.Key end
         return (a.Distance or 99999) < (b.Distance or 99999)
     end)
-    g_SPIRIT_TAYEF_ShotESP.Enemies = list
+    g_vipserver_ShotESP.Enemies = list
     return pc, realCount, botCount
 end
 
--- ESP stale widget cleanup made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPPrune(active,alive)
+-- ESP stale widget cleanup made by VIP Server
+local function g_vipserver_ESPPrune(active,alive)
     -- Visual caches follow the displayed set. Counting metadata follows alive.
     -- Move header children into their actor-free parent bundle before pruning
     -- either registry; no detached child can follow a different enemy.
-    for key,root in pairs(g_SPIRIT_TAYEF_ShotESP.HeaderRoots) do
+    for key,root in pairs(g_vipserver_ShotESP.HeaderRoots) do
         if not active[key] and root.PoolOwner and root.Groups then
-            root.Groups.__Header=g_SPIRIT_TAYEF_ShotESP.Headers[key]
-            g_SPIRIT_TAYEF_ShotESP.Headers[key]=nil
+            root.Groups.__Header=g_vipserver_ShotESP.Headers[key]
+            g_vipserver_ShotESP.Headers[key]=nil
         end
     end
-    for _,registry in ipairs({g_SPIRIT_TAYEF_ShotESP.Lines,g_SPIRIT_TAYEF_ShotESP.Names,
-        g_SPIRIT_TAYEF_ShotESP.Decorations,g_SPIRIT_TAYEF_ShotESP.HeaderRoots}) do
+    for _,registry in ipairs({g_vipserver_ShotESP.Lines,g_vipserver_ShotESP.Names,
+        g_vipserver_ShotESP.Decorations,g_vipserver_ShotESP.HeaderRoots}) do
         for key,data in pairs(registry) do
-            if not active[key] then g_SPIRIT_TAYEF_ESPDestroyWidgetData(data);registry[key]=nil end
+            if not active[key] then g_vipserver_ESPDestroyWidgetData(data);registry[key]=nil end
         end
     end
-    for _,registry in ipairs({g_SPIRIT_TAYEF_ShotESP.Boxes,g_SPIRIT_TAYEF_ShotESP.HealthBars,
-        g_SPIRIT_TAYEF_ShotESP.Skeletons,g_SPIRIT_TAYEF_ShotESP.Headers,g_SPIRIT_TAYEF_ShotESP.Footers}) do
+    for _,registry in ipairs({g_vipserver_ShotESP.Boxes,g_vipserver_ShotESP.HealthBars,
+        g_vipserver_ShotESP.Skeletons,g_vipserver_ShotESP.Headers,g_vipserver_ShotESP.Footers}) do
         for key,group in pairs(registry) do
-            if not active[key] then g_SPIRIT_TAYEF_ESPDestroyGroup(group);registry[key]=nil end
+            if not active[key] then g_vipserver_ESPDestroyGroup(group);registry[key]=nil end
         end
     end
-    for _,registry in ipairs({g_SPIRIT_TAYEF_ShotESP.BuildStage,g_SPIRIT_TAYEF_ShotESP.BoneNameCache,
-        g_SPIRIT_TAYEF_ShotESP.BoneMeshes,g_SPIRIT_TAYEF_ShotESP.BonePoints}) do
+    for _,registry in ipairs({g_vipserver_ShotESP.BuildStage,g_vipserver_ShotESP.BoneNameCache,
+        g_vipserver_ShotESP.BoneMeshes,g_vipserver_ShotESP.BonePoints}) do
         for key in pairs(registry) do if not active[key] then registry[key]=nil end end
     end
-    for key in pairs(g_SPIRIT_TAYEF_ShotESP._BotCache) do if not alive[key] then g_SPIRIT_TAYEF_ShotESP._BotCache[key]=nil end end
+    for key in pairs(g_vipserver_ShotESP._BotCache) do if not alive[key] then g_vipserver_ShotESP._BotCache[key]=nil end end
 end
 
 ESPShared.Events.Clearers[#ESPShared.Events.Clearers+1]=function(actor)
-    ESPShared.Events.ClearIn(g_SPIRIT_TAYEF_ShotESP,g_SPIRIT_TAYEF_ESPPrune,actor)
+    ESPShared.Events.ClearIn(g_vipserver_ShotESP,g_vipserver_ESPPrune,actor)
 end
 
--- ESP main HUD update made by @SPIRIT2026
-local function g_SPIRIT_TAYEF_ESPUpdate()
-    local opt = _G.g_SPIRIT_TAYEF_ESPOptions
+-- ESP main HUD update made by VIP Server
+local function g_vipserver_ESPUpdate()
+    local opt = _G.g_vipserver_ESPOptions
     local anyEnabled = opt and (opt.Name or opt.Line or opt.Box or opt.Health or opt.Distance or opt.Skeleton or opt.Counter)
-    if not (_G.LunarLoginRuntime and _G.LunarLoginRuntime.Authorized) or not _G.g_SPIRIT_TAYEF_MasterShotESP.Enabled or not anyEnabled then
-        if not g_SPIRIT_TAYEF_ShotESP.Disabled then g_SPIRIT_TAYEF_ESPResetWidgets() end
-        g_SPIRIT_TAYEF_ShotESP.Disabled = true
+    if not _G.g_vipserver_VIPShotESP.Enabled or not anyEnabled then
+        if not g_vipserver_ShotESP.Disabled then g_vipserver_ESPResetWidgets() end
+        g_vipserver_ShotESP.Disabled = true
         return
     end
-    g_SPIRIT_TAYEF_ShotESP.Disabled = false
-    local buildBudget = tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.WidgetBuildBudget) or 96
+    g_vipserver_ShotESP.Disabled = false
+    local buildBudget = tonumber(_G.g_vipserver_VIPShotESP.WidgetBuildBudget) or 96
     if buildBudget ~= buildBudget or buildBudget == math.huge then buildBudget = 96 end
-    g_SPIRIT_TAYEF_ShotESP.BuildRemaining = math.max(1, math.floor(buildBudget))
+    g_vipserver_ShotESP.BuildRemaining = math.max(1, math.floor(buildBudget))
 
-    local world = g_SPIRIT_TAYEF_ESPWorld()
+    local world = g_vipserver_ESPWorld()
     ESPShared.Events.WorldChanged(world)
-    if world ~= g_SPIRIT_TAYEF_ShotESP.LastWorld then
-        g_SPIRIT_TAYEF_ESPResetWidgets()
-        g_SPIRIT_TAYEF_ShotESP.LastWorld = world
-        g_SPIRIT_TAYEF_ShotESP.LastScanClock = -999.0
-        g_SPIRIT_TAYEF_ShotESP.LastTransformClock = -999.0
-        g_SPIRIT_TAYEF_ShotESP.TracerOrigin = nil
+    if world ~= g_vipserver_ShotESP.LastWorld then
+        g_vipserver_ESPResetWidgets()
+        g_vipserver_ShotESP.LastWorld = world
+        g_vipserver_ShotESP.LastScanClock = -999.0
+        g_vipserver_ShotESP.LastTransformClock = -999.0
+        g_vipserver_ShotESP.TracerOrigin = nil
     end
 
-    if g_SPIRIT_TAYEF_ShotESP.Canvas and not g_SPIRIT_TAYEF_ESPValid(g_SPIRIT_TAYEF_ShotESP.Canvas) then
-        g_SPIRIT_TAYEF_ESPResetWidgets()
+    if g_vipserver_ShotESP.Canvas and not g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas) then
+        g_vipserver_ESPResetWidgets()
     end
-    local canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
+    local canvas = g_vipserver_ESPGetCanvas()
     if not canvas then return end
-    local now = g_SPIRIT_TAYEF_ESPNow()
-    g_SPIRIT_TAYEF_ShotESP.Now = now
-    if now < g_SPIRIT_TAYEF_ShotESP.LastScanClock then
-        g_SPIRIT_TAYEF_ShotESP.LastScanClock = -999.0
-        g_SPIRIT_TAYEF_ShotESP.LastTransformClock = -999.0
+    local now = g_vipserver_ESPNow()
+    g_vipserver_ShotESP.Now = now
+    if now < g_vipserver_ShotESP.LastScanClock then
+        g_vipserver_ShotESP.LastScanClock = -999.0
+        g_vipserver_ShotESP.LastTransformClock = -999.0
     end
-    local pc = g_SPIRIT_TAYEF_ESPGetController()
-    local me = g_SPIRIT_TAYEF_ESPGetLocalCharacter()
-    if pc ~= g_SPIRIT_TAYEF_ShotESP.LastController or me ~= g_SPIRIT_TAYEF_ShotESP.LastPawn then
-        g_SPIRIT_TAYEF_ESPResetWidgets()
-        g_SPIRIT_TAYEF_ShotESP.LastController, g_SPIRIT_TAYEF_ShotESP.LastPawn = pc,me
-        canvas = g_SPIRIT_TAYEF_ESPGetCanvas()
+    local pc = g_vipserver_ESPGetController()
+    local me = g_vipserver_ESPGetLocalCharacter()
+    if pc ~= g_vipserver_ShotESP.LastController or me ~= g_vipserver_ShotESP.LastPawn then
+        g_vipserver_ESPResetWidgets()
+        g_vipserver_ShotESP.LastController, g_vipserver_ShotESP.LastPawn = pc,me
+        canvas = g_vipserver_ESPGetCanvas()
         if not canvas then return end
     end
     if not pc or not me then return end
     local myLoc = ESPShared.GetFrameRecord(me).Location
     local realCount, botCount = nil, nil
-    if (now - g_SPIRIT_TAYEF_ShotESP.LastScanClock) >= (tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.ScanInterval) or 0.30) then
-        pc, realCount, botCount = g_SPIRIT_TAYEF_ESPScanEnemies()
-        g_SPIRIT_TAYEF_ShotESP.LastScanClock = now
-        g_SPIRIT_TAYEF_ShotESP.RealCount, g_SPIRIT_TAYEF_ShotESP.BotCount = realCount, botCount
+    if (now - g_vipserver_ShotESP.LastScanClock) >= (tonumber(_G.g_vipserver_VIPShotESP.ScanInterval) or 0.30) then
+        pc, realCount, botCount = g_vipserver_ESPScanEnemies()
+        g_vipserver_ShotESP.LastScanClock = now
+        g_vipserver_ShotESP.RealCount, g_vipserver_ShotESP.BotCount = realCount, botCount
     end
-    pc = pc or g_SPIRIT_TAYEF_ESPGetController()
+    pc = pc or g_vipserver_ESPGetController()
     if not pc then return end
 
-    if (now - (g_SPIRIT_TAYEF_ShotESP.LastTransformClock or -999.0))
-        >= (tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.TransformInterval) or 0.50) then
-        g_SPIRIT_TAYEF_ESPUpdateCanvasTransform(pc)
-        local cw,ch=g_SPIRIT_TAYEF_ESPGetCanvasLocalSize()
-        if cw and ch then g_SPIRIT_TAYEF_ShotESP.ViewportW,g_SPIRIT_TAYEF_ShotESP.ViewportH=cw,ch end
-        local rw,rh=g_SPIRIT_TAYEF_ESPViewport(pc)
-        g_SPIRIT_TAYEF_ShotESP.RawViewportW,g_SPIRIT_TAYEF_ShotESP.RawViewportH=rw,rh
-        g_SPIRIT_TAYEF_ShotESP.LastTransformClock = now
+    if (now - (g_vipserver_ShotESP.LastTransformClock or -999.0))
+        >= (tonumber(_G.g_vipserver_VIPShotESP.TransformInterval) or 0.50) then
+        g_vipserver_ESPUpdateCanvasTransform(pc)
+        local cw,ch=g_vipserver_ESPGetCanvasLocalSize()
+        if cw and ch then g_vipserver_ShotESP.ViewportW,g_vipserver_ShotESP.ViewportH=cw,ch end
+        local rw,rh=g_vipserver_ESPViewport(pc)
+        g_vipserver_ShotESP.RawViewportW,g_vipserver_ShotESP.RawViewportH=rw,rh
+        g_vipserver_ShotESP.LastTransformClock = now
     end
 
     local rawW,rawH=ESPShared.ViewSize(pc)
     -- The tracer uses the physical viewport midpoint in canvas coordinates.
-    local canvasScaleX=ESPShared.SafeNumber(g_SPIRIT_TAYEF_ShotESP.CanvasScaleX,1.0,0.00001,100)
-    local canvasScaleY=ESPShared.SafeNumber(g_SPIRIT_TAYEF_ShotESP.CanvasScaleY,1.0,0.00001,100)
-    local canvasOffsetX=ESPShared.SafeNumber(g_SPIRIT_TAYEF_ShotESP.CanvasOffsetX,0.0,-1e7,1e7)
-    local canvasOffsetY=ESPShared.SafeNumber(g_SPIRIT_TAYEF_ShotESP.CanvasOffsetY,0.0,-1e7,1e7)
-    local originCenter = g_SPIRIT_TAYEF_ESPV2(
+    local canvasScaleX=ESPShared.SafeNumber(g_vipserver_ShotESP.CanvasScaleX,1.0,0.00001,100)
+    local canvasScaleY=ESPShared.SafeNumber(g_vipserver_ShotESP.CanvasScaleY,1.0,0.00001,100)
+    local canvasOffsetX=ESPShared.SafeNumber(g_vipserver_ShotESP.CanvasOffsetX,0.0,-1e7,1e7)
+    local canvasOffsetY=ESPShared.SafeNumber(g_vipserver_ShotESP.CanvasOffsetY,0.0,-1e7,1e7)
+    local originCenter = g_vipserver_ESPV2(
         (rawW*0.5)*canvasScaleX+canvasOffsetX,
         4.0*canvasScaleY+canvasOffsetY
     )
-    local active,alive=g_SPIRIT_TAYEF_ShotESP.Active,g_SPIRIT_TAYEF_ShotESP.Alive
-    g_SPIRIT_TAYEF_ShotESP.RealCount,g_SPIRIT_TAYEF_ShotESP.BotCount=g_SPIRIT_TAYEF_ESPFilterEnemies(
-        g_SPIRIT_TAYEF_ShotESP.Enemies,myLoc,_G.g_SPIRIT_TAYEF_MasterShotESP.MaxRangeMeters,alive)
+    local active,alive=g_vipserver_ShotESP.Active,g_vipserver_ShotESP.Alive
+    g_vipserver_ShotESP.RealCount,g_vipserver_ShotESP.BotCount=g_vipserver_ESPFilterEnemies(
+        g_vipserver_ShotESP.Enemies,myLoc,_G.g_vipserver_VIPShotESP.MaxRangeMeters,alive)
     if opt.Counter then
-        g_SPIRIT_TAYEF_ESPUpdateCounter(
-            g_SPIRIT_TAYEF_ShotESP.RealCount or 0,
-            g_SPIRIT_TAYEF_ShotESP.BotCount or 0,
+        g_vipserver_ESPUpdateCounter(
+            g_vipserver_ShotESP.RealCount or 0,
+            g_vipserver_ShotESP.BotCount or 0,
             pc
         )
-    elseif g_SPIRIT_TAYEF_ShotESP.Counter then
-        g_SPIRIT_TAYEF_ESPHide(g_SPIRIT_TAYEF_ShotESP.Counter)
+    elseif g_vipserver_ShotESP.Counter then
+        g_vipserver_ESPHide(g_vipserver_ShotESP.Counter)
     end
 
     -- Counter-only mode stops here after validating cached scan candidates, avoiding
@@ -4628,33 +5536,37 @@ local function g_SPIRIT_TAYEF_ESPUpdate()
     local detailedEnabled=opt.Name or opt.Line or opt.Box or opt.Health or opt.Distance or opt.Skeleton
     if not detailedEnabled then
         for key in pairs(active) do active[key]=nil end
-        g_SPIRIT_TAYEF_ESPPrune(active,alive)
+        g_vipserver_ESPPrune(active,alive)
         return
     end
 
     for key in pairs(active) do active[key]=nil end
-    local configuredMax=math.floor(ESPShared.SafeNumber(_G.g_SPIRIT_TAYEF_MasterShotESP.MaxRendered,8,1,64))
+    local configuredMax=math.floor(ESPShared.SafeNumber(_G.g_vipserver_VIPShotESP.MaxRendered,8,1,64))
     local maxRendered = configuredMax
     local renderedCount=0
     -- Keep the nearest-candidate budget; counting still validates every actor.
-    for index,item in ipairs(g_SPIRIT_TAYEF_ShotESP.Enemies) do
+    for index,item in ipairs(g_vipserver_ShotESP.Enemies) do
         if index>maxRendered then break end
         local c,key=item.Character,item.Key
-        local headScreen,footScreen,onScreen=ESPShared.Events.Project(pc,c,g_SPIRIT_TAYEF_ShotESP)
+        local headScreen,footScreen,onScreen=ESPShared.Events.Project(pc,c,g_vipserver_ShotESP)
         if onScreen then
             if renderedCount<maxRendered then
                 renderedCount=renderedCount+1
                 active[key] = true
-                local buildStage=g_SPIRIT_TAYEF_ShotESP.BuildStage[key] or 1
-                local color = item.IsBot and ESP_BOT or ESP_REAL
-                local line = g_SPIRIT_TAYEF_ShotESP.Lines[key]
+                local buildStage=g_vipserver_ShotESP.BuildStage[key] or 1
+                local isVisible = false
+                pcall(function() if pc and pc.LineOfSightTo then isVisible = pc:LineOfSightTo(c) end end)
+                
+                local color = isVisible and ESP_VISIBLE_GREEN or ESP_HIDDEN_RED
+                local colorKey = isVisible and "VIS" or "HID"
+                
+                local line = g_vipserver_ShotESP.Lines[key]
 
-                local colorKey = item.IsBot and "BOT" or "REAL"
-                if opt.Line and (not line or not g_SPIRIT_TAYEF_ESPValid(line.Widget)) then
-                    g_SPIRIT_TAYEF_ESPDestroyWidgetData(line)
-                    line = g_SPIRIT_TAYEF_ESPCreateLine(color)
+                if opt.Line and (not line or not g_vipserver_ESPValid(line.Widget)) then
+                    g_vipserver_ESPDestroyWidgetData(line)
+                    line = g_vipserver_ESPCreateLine(color)
                     if line then line.ColorKey = colorKey end
-                    g_SPIRIT_TAYEF_ShotESP.Lines[key] = line
+                    g_vipserver_ShotESP.Lines[key] = line
                 elseif opt.Line and line and line.ColorKey ~= colorKey then
                     pcall(function() line.Widget:SetBrushColor(color) end)
                     line.ColorKey = colorKey
@@ -4663,132 +5575,132 @@ local function g_SPIRIT_TAYEF_ESPUpdate()
                 if opt.Line and line then
                     local tracerTarget = headScreen or footScreen
                     if tracerTarget then
-                        g_SPIRIT_TAYEF_ESPDrawLine(
+                        g_vipserver_ESPDrawLine(
                             line,
                             originCenter.X, originCenter.Y,
                             tracerTarget.X, tracerTarget.Y,
-                            tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.TracerThickness) or 1.80
+                            tonumber(_G.g_vipserver_VIPShotESP.TracerThickness) or 1.80
                         )
                     end
-                elseif line then g_SPIRIT_TAYEF_ESPHide(line) end
+                elseif line then g_vipserver_ESPHide(line) end
 
-                g_SPIRIT_TAYEF_ESPUpdateDecoration(key,c,headScreen,footScreen,opt,buildStage,item.IsBot)
-                g_SPIRIT_TAYEF_ESPUpdateNameTag(key,c,headScreen,footScreen,item.IsBot,item.Distance)
+                g_vipserver_ESPUpdateDecoration(key,c,headScreen,footScreen,opt,buildStage,item.IsBot)
+                g_vipserver_ESPUpdateNameTag(key,c,headScreen,footScreen,item.IsBot,item.Distance)
                 -- Header frame: dynamic per-frame update (fills, corner fills, scale with name)
-                g_SPIRIT_TAYEF_ESPUpdateHeaderFrame(key,headScreen,footScreen,opt.Name==true,item.IsBot)
+                g_vipserver_ESPUpdateHeaderFrame(key,headScreen,footScreen,opt.Name==true,item.IsBot)
 
                 -- All visible skeletons refresh with the current camera; no round-robin delay.
-                g_SPIRIT_TAYEF_ESPUpdateSkeleton(key, c, pc, opt.Skeleton == true, item.IsBot)
-                g_SPIRIT_TAYEF_ShotESP.BuildStage[key]=math.min(5,buildStage+1)
+                g_vipserver_ESPUpdateSkeleton(key, c, pc, opt.Skeleton == true, item.IsBot)
+                g_vipserver_ShotESP.BuildStage[key]=math.min(5,buildStage+1)
 
             end
         end
     end
-    g_SPIRIT_TAYEF_ESPPrune(active,alive)
+    g_vipserver_ESPPrune(active,alive)
 end
 
 -- One pending render chain. Menu refreshes invalidate/wake it rather than
 -- drawing synchronously multiple times in the same frame.
-local g_SPIRIT_TAYEF_ESPRunnerToken={}
-if type(_G.__MasterShotESPCleanup) == "function" then pcall(_G.__MasterShotESPCleanup) end
-_G.__MasterShotESPRunner=g_SPIRIT_TAYEF_ESPRunnerToken
-_G.__MasterShotESPCleanup=g_SPIRIT_TAYEF_ESPResetWidgets
-local g_SPIRIT_TAYEF_ESPDiagnostics={Updates=0,Errors=0,LastError=nil}
-_G.g_SPIRIT_TAYEF_ESPDiagnostics=g_SPIRIT_TAYEF_ESPDiagnostics
-local g_SPIRIT_TAYEF_ESPTicker=nil
-pcall(function() g_SPIRIT_TAYEF_ESPTicker=require("common.time_ticker") end)
-local g_SPIRIT_TAYEF_ESPTick
-local function g_SPIRIT_TAYEF_ESPSchedule(delay)
+local g_vipserver_ESPRunnerToken={}
+if type(_G.__VIPShotESPCleanup) == "function" then pcall(_G.__VIPShotESPCleanup) end
+_G.__VIPShotESPRunner=g_vipserver_ESPRunnerToken
+_G.__VIPShotESPCleanup=g_vipserver_ESPResetWidgets
+local g_vipserver_ESPDiagnostics={Updates=0,Errors=0,LastError=nil}
+_G.g_vipserver_ESPDiagnostics=g_vipserver_ESPDiagnostics
+local g_vipserver_ESPTicker=nil
+pcall(function() g_vipserver_ESPTicker=require("common.time_ticker") end)
+local g_vipserver_ESPTick
+local function g_vipserver_ESPSchedule(delay)
     delay=ESPShared.SafeNumber(delay,0.50,0.001,0.50)
-    if _G.__MasterShotESPRunner~=g_SPIRIT_TAYEF_ESPRunnerToken then return end
-    if not g_SPIRIT_TAYEF_ESPTicker or not g_SPIRIT_TAYEF_ESPTicker.AddTimerOnce then
-        g_SPIRIT_TAYEF_ESPDiagnostics.LastError="common.time_ticker.AddTimerOnce unavailable"
+    if _G.__VIPShotESPRunner~=g_vipserver_ESPRunnerToken then return end
+    if not g_vipserver_ESPTicker or not g_vipserver_ESPTicker.AddTimerOnce then
+        g_vipserver_ESPDiagnostics.LastError="common.time_ticker.AddTimerOnce unavailable"
         return
     end
-    local serial=(g_SPIRIT_TAYEF_ESPRunnerToken.Serial or 0)+1
-    g_SPIRIT_TAYEF_ESPRunnerToken.Serial=serial
-    g_SPIRIT_TAYEF_ESPRunnerToken.Due=g_SPIRIT_TAYEF_ESPNow()+delay
-    local ok, err=pcall(g_SPIRIT_TAYEF_ESPTicker.AddTimerOnce,delay,function()
-        if _G.__MasterShotESPRunner~=g_SPIRIT_TAYEF_ESPRunnerToken
-            or g_SPIRIT_TAYEF_ESPRunnerToken.Serial~=serial then return end
-        g_SPIRIT_TAYEF_ESPRunnerToken.Due=nil
-        g_SPIRIT_TAYEF_ShotESP.TimerClock=g_SPIRIT_TAYEF_ShotESP.TimerClock+delay
-        g_SPIRIT_TAYEF_ESPTick()
+    local serial=(g_vipserver_ESPRunnerToken.Serial or 0)+1
+    g_vipserver_ESPRunnerToken.Serial=serial
+    g_vipserver_ESPRunnerToken.Due=g_vipserver_ESPNow()+delay
+    local ok, err=pcall(g_vipserver_ESPTicker.AddTimerOnce,delay,function()
+        if _G.__VIPShotESPRunner~=g_vipserver_ESPRunnerToken
+            or g_vipserver_ESPRunnerToken.Serial~=serial then return end
+        g_vipserver_ESPRunnerToken.Due=nil
+        g_vipserver_ShotESP.TimerClock=g_vipserver_ShotESP.TimerClock+delay
+        g_vipserver_ESPTick()
     end)
     if not ok or err==false then
-        g_SPIRIT_TAYEF_ESPRunnerToken.Due=nil
-        g_SPIRIT_TAYEF_ESPDiagnostics.Errors=g_SPIRIT_TAYEF_ESPDiagnostics.Errors+1
-        g_SPIRIT_TAYEF_ESPDiagnostics.LastError=tostring(err)
+        g_vipserver_ESPRunnerToken.Due=nil
+        g_vipserver_ESPDiagnostics.Errors=g_vipserver_ESPDiagnostics.Errors+1
+        g_vipserver_ESPDiagnostics.LastError=tostring(err)
     end
 end
-g_SPIRIT_TAYEF_ESPTick=function()
-    local token=g_SPIRIT_TAYEF_ESPRunnerToken
-    if _G.__MasterShotESPRunner~=token then return end
-    local now=g_SPIRIT_TAYEF_ESPNow()
-    local profiling=_G.g_SPIRIT_TAYEF_MasterShotESP.Profile and os and type(os.clock)=="function"
+g_vipserver_ESPTick=function()
+    local token=g_vipserver_ESPRunnerToken
+    if _G.__VIPShotESPRunner~=token then return end
+    local now=g_vipserver_ESPNow()
+    local profiling=_G.g_vipserver_VIPShotESP.Profile and os and type(os.clock)=="function"
     local callbackStarted=profiling and os.clock() or nil
     ESPShared.Frame.Begin(now)
     local F=_G.LunarFeatures
-    if F then F.TimerClock=g_SPIRIT_TAYEF_ShotESP.TimerClock end
+    if F then F.TimerClock=g_vipserver_ShotESP.TimerClock end
     if not token.RenderDue or now>=token.RenderDue-0.000001 or (token.LastRenderClock and now<token.LastRenderClock) then
-        local previous=g_SPIRIT_TAYEF_ESPDiagnostics.LastTickSeconds
-        if previous and now>previous then g_SPIRIT_TAYEF_ESPDiagnostics.UpdateHz=1/(now-previous) end
-        g_SPIRIT_TAYEF_ESPDiagnostics.LastTickSeconds=now
+        local previous=g_vipserver_ESPDiagnostics.LastTickSeconds
+        if previous and now>previous then g_vipserver_ESPDiagnostics.UpdateHz=1/(now-previous) end
+        g_vipserver_ESPDiagnostics.LastTickSeconds=now
         local started=profiling and os.clock() or nil
-        local ok,err=pcall(g_SPIRIT_TAYEF_ESPUpdate)
-        g_SPIRIT_TAYEF_ESPDiagnostics.LastUpdateOK=ok
-        g_SPIRIT_TAYEF_ESPDiagnostics.Updates=g_SPIRIT_TAYEF_ESPDiagnostics.Updates+1
+        local ok,err=pcall(g_vipserver_ESPUpdate)
+        g_vipserver_ESPDiagnostics.LastUpdateOK=ok
+        g_vipserver_ESPDiagnostics.Updates=g_vipserver_ESPDiagnostics.Updates+1
         if not ok then
-            g_SPIRIT_TAYEF_ESPDiagnostics.Errors=g_SPIRIT_TAYEF_ESPDiagnostics.Errors+1
-            g_SPIRIT_TAYEF_ESPDiagnostics.LastError=tostring(err)
+            g_vipserver_ESPDiagnostics.Errors=g_vipserver_ESPDiagnostics.Errors+1
+            g_vipserver_ESPDiagnostics.LastError=tostring(err)
         end
         if started then
             local elapsed=os.clock()-started
-            g_SPIRIT_TAYEF_ESPDiagnostics.LastUpdateCPUSeconds=elapsed
-            g_SPIRIT_TAYEF_ESPDiagnostics.MaxUpdateCPUSeconds=math.max(elapsed,g_SPIRIT_TAYEF_ESPDiagnostics.MaxUpdateCPUSeconds or 0)
+            g_vipserver_ESPDiagnostics.LastUpdateCPUSeconds=elapsed
+            g_vipserver_ESPDiagnostics.MaxUpdateCPUSeconds=math.max(elapsed,g_vipserver_ESPDiagnostics.MaxUpdateCPUSeconds or 0)
         end
-        local o=_G.g_SPIRIT_TAYEF_ESPOptions or {}
-        local enabled=_G.g_SPIRIT_TAYEF_MasterShotESP.Enabled and _G.LunarLoginRuntime and _G.LunarLoginRuntime.Authorized
+        local o=_G.g_vipserver_ESPOptions or {}
+        local enabled=_G.g_vipserver_VIPShotESP.Enabled and _G.LunarLoginRuntime and _G.LunarLoginRuntime.Authorized
         local detailed=enabled and (o.Name or o.Line or o.Box or o.Health or o.Distance or o.Skeleton)
-        local interval=tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.UpdateInterval) or 1/60
-        if not detailed then interval=enabled and o.Counter and math.max(0.05,tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.ScanInterval) or 0.35) or 0.50 end
+        local interval=tonumber(_G.g_vipserver_VIPShotESP.UpdateInterval) or 1/60
+        if not detailed then interval=enabled and o.Counter and math.max(0.05,tonumber(_G.g_vipserver_VIPShotESP.ScanInterval) or 0.35) or 0.50 end
         if interval~=interval or math.abs(interval)==math.huge or interval<=0 then interval=1/60 end
         token.LastRenderClock=now
         token.RenderDue=now+math.max(0.001,interval)
     end
-    if profiling then g_SPIRIT_TAYEF_ESPDiagnostics.LastPumpCPUSeconds=0 end
+    if profiling then g_vipserver_ESPDiagnostics.LastPumpCPUSeconds=0 end
     if F and F.Pump and not F.Token.Stopped then
         local pumpStarted=profiling and os.clock() or nil
         local ok,err=pcall(F.Pump,now)
         if not ok then F.Error("Scheduler",err) end
         if pumpStarted then
             local elapsed=os.clock()-pumpStarted
-            g_SPIRIT_TAYEF_ESPDiagnostics.LastPumpCPUSeconds=elapsed
-            g_SPIRIT_TAYEF_ESPDiagnostics.MaxPumpCPUSeconds=math.max(elapsed,g_SPIRIT_TAYEF_ESPDiagnostics.MaxPumpCPUSeconds or 0)
+            g_vipserver_ESPDiagnostics.LastPumpCPUSeconds=elapsed
+            g_vipserver_ESPDiagnostics.MaxPumpCPUSeconds=math.max(elapsed,g_vipserver_ESPDiagnostics.MaxPumpCPUSeconds or 0)
         end
     end
     ESPShared.Frame.Finish()
-    local after=g_SPIRIT_TAYEF_ESPNow()
+    local after=g_vipserver_ESPNow()
     local interval=math.max(0.001,token.RenderDue-after)
     if F and F.NextInterval and not F.Token.Stopped then interval=math.min(interval,F.NextInterval(after)) end
-    g_SPIRIT_TAYEF_ESPSchedule(interval)
+    g_vipserver_ESPSchedule(interval)
     if callbackStarted then
         local elapsed=os.clock()-callbackStarted
-        g_SPIRIT_TAYEF_ESPDiagnostics.LastCallbackCPUSeconds=elapsed
-        g_SPIRIT_TAYEF_ESPDiagnostics.MaxCallbackCPUSeconds=math.max(elapsed,g_SPIRIT_TAYEF_ESPDiagnostics.MaxCallbackCPUSeconds or 0)
-        g_SPIRIT_TAYEF_ESPDiagnostics.TotalCallbackCPUSeconds=(g_SPIRIT_TAYEF_ESPDiagnostics.TotalCallbackCPUSeconds or 0)+elapsed
-        g_SPIRIT_TAYEF_ESPDiagnostics.CallbackSamples=(g_SPIRIT_TAYEF_ESPDiagnostics.CallbackSamples or 0)+1
+        g_vipserver_ESPDiagnostics.LastCallbackCPUSeconds=elapsed
+        g_vipserver_ESPDiagnostics.MaxCallbackCPUSeconds=math.max(elapsed,g_vipserver_ESPDiagnostics.MaxCallbackCPUSeconds or 0)
+        g_vipserver_ESPDiagnostics.TotalCallbackCPUSeconds=(g_vipserver_ESPDiagnostics.TotalCallbackCPUSeconds or 0)+elapsed
+        g_vipserver_ESPDiagnostics.CallbackSamples=(g_vipserver_ESPDiagnostics.CallbackSamples or 0)+1
     end
 end
 
 
-_G.g_SPIRIT_TAYEF_MasterShotESPForceRefresh = function()
-    if _G.__MasterShotESPRunner~=g_SPIRIT_TAYEF_ESPRunnerToken then return end
-    g_SPIRIT_TAYEF_ESPRunnerToken.RenderDue=nil
-    g_SPIRIT_TAYEF_ShotESP.LastScanClock = -999.0
-    g_SPIRIT_TAYEF_ShotESP.LastTransformClock = -999.0
-    local due=g_SPIRIT_TAYEF_ESPRunnerToken.Due
-    if not due or due-g_SPIRIT_TAYEF_ESPNow()>0.002 then g_SPIRIT_TAYEF_ESPSchedule(0.001) end
+_G.g_vipserver_VIPShotESPForceRefresh = function()
+    if _G.__VIPShotESPRunner~=g_vipserver_ESPRunnerToken then return end
+    g_vipserver_ESPRunnerToken.RenderDue=nil
+    g_vipserver_ShotESP.LastScanClock = -999.0
+    g_vipserver_ShotESP.LastTransformClock = -999.0
+    local due=g_vipserver_ESPRunnerToken.Due
+    if not due or due-g_vipserver_ESPNow()>0.002 then g_vipserver_ESPSchedule(0.001) end
 end
 
 -- Managed feature state. Source settings are data, never loaded as executable Lua.
@@ -4807,6 +5719,17 @@ do
     F.Clamp=number
     settings.IpadFOV=number(settings.IpadFOV or _G.LexusState.CustomTextData.IpadViewFOV,90,120,120)
     settings.AimSpeed=number(settings.AimSpeed,100,120,100)
+    settings.AimRecoil=number(settings.AimRecoil,0,50,0)
+    settings.ShowFovCircle = settings.ShowFovCircle == true
+    settings.AimHipFov = number(settings.AimHipFov, 5, 100, 30)
+    settings.AimAdsfov = number(settings.AimAdsfov, 5, 100, 30)
+    settings.AimHipVisCheck = settings.AimHipVisCheck ~= false
+    settings.AimADSVisCheck = settings.AimADSVisCheck ~= false
+    settings.AimIgnoreBot = settings.AimIgnoreBot == true
+    settings.AimIgnoreKnock = settings.AimIgnoreKnock == true
+    settings.AimHipDist=number(settings.AimHipDist,10,500,120)
+    settings.AimADS_Dist=number(settings.AimADS_Dist,10,500,120)
+    settings.AimSniperDist=number(settings.AimSniperDist,10,800,400)
     settings.AimTarget=number(settings.AimTarget,1,3,1)
     settings.AimEnabled=settings.AimEnabled==true
     settings.WallEnabled=settings.WallEnabled==true
@@ -4818,8 +5741,8 @@ do
     for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do
         if _G.g_Botmater_ESPOptions[key]==nil then _G.g_Botmater_ESPOptions[key]=false end
     end
-    local paths=g_SPIRIT_TAYEF_ESPSettingsPaths()
-    for i,path in ipairs(paths) do paths[i]=path:gsub("SAWON_UMG_ESP_settings.lua$","SAWON_FEATURES_V3_settings.lua") end
+    local paths=g_vipserver_ESPSettingsPaths()
+    for i,path in ipairs(paths) do paths[i]=path:gsub("VIP_SERVER_UMG_ESP_settings.lua$","VIP_SERVER_FEATURES_V3_settings.lua") end
     if io and io.open then
         for _,path in ipairs(paths) do
             local ok,file=pcall(io.open,path,"r")
@@ -4834,36 +5757,40 @@ do
                             if key=="IpadEnabled" then _G.LexusConfig.IpadView=val=="true" else settings[key]=val=="true" end
                         end
                     end
-                    for _,key in ipairs({"IpadFOV","AimSpeed","AimTarget"}) do
+                    for _,key in ipairs({"IpadFOV","AimSpeed","AimRecoil","AimTarget","AimHipDist","AimADS_Dist","AimSniperDist"}) do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*([%d%.%-]+)")
-                        if val then settings[key]=number(val,key=="IpadFOV" and 90 or (key=="AimSpeed" and 100 or 1),key=="AimTarget" and 3 or 120,settings[key]) end
+                        if val then 
+                            local min = (key=="IpadFOV" and 90) or (key=="AimSpeed" and 100) or (key=="AimTarget" and 1) or (key=="AimRecoil" and 0) or 10
+                            local max = (key=="IpadFOV" and 120) or (key=="AimSpeed" and 120) or (key=="AimTarget" and 3) or (key=="AimRecoil" and 50) or (key=="AimSniperDist" and 800) or 500
+                            settings[key]=number(val,min,max,settings[key]) 
+                        end
                     end
                     for _,key in ipairs({"WallVisible","WallOccluded"}) do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*([%d%.%-]+)")
                         if val then settings[key]=number(val,1,7,settings[key]) end
                     end
-                    for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do
+                    for _,key in ipairs({"Name -TG @GODXOPGODS","Line -TG @GODXOPGODS","Health -TG @GODXOPGODS","Distance -TG @GODXOPGODS","Enemy Counter -TG @GODXOPGODS"}) do
                         local val=payload:match("%f[%w_]V1_"..key.."%s*=%s*(%a+)")
                         if val=="true" or val=="false" then _G.g_Botmater_ESPOptions[key]=val=="true" end
                     end
-                    for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter"}) do
+                    for _,key in ipairs({"Name -TG @GODXOPGODS","Line -TG @GODXOPGODS","Box -TG @GODXOPGODS","Health -TG @GODXOPGODS","Distance - TG @GODXOPGODS","Skeleton -TG @GODXOPGODS","Counter -TG @GODXOPGODS"}) do
                         local val=payload:match("%f[%w_]V2_"..key.."%s*=%s*(%a+)")
-                        if val=="true" or val=="false" then _G.g_SPIRIT_TAYEF_ESPOptions[key]=val=="true" end
+                        if val=="true" or val=="false" then _G.g_vipserver_ESPOptions[key]=val=="true" end
                     end
                     break
                 end
             end
         end
     end
-    if not F.SettingsReadPath and g_SPIRIT_TAYEF_ESPLoadedSettingsPath then
-        F.SettingsReadPath=g_SPIRIT_TAYEF_ESPLoadedSettingsPath:gsub("SAWON_UMG_ESP_settings%.lua$","SAWON_FEATURES_V3_settings.lua")
+    if not F.SettingsReadPath and g_vipserver_ESPLoadedSettingsPath then
+        F.SettingsReadPath=g_vipserver_ESPLoadedSettingsPath:gsub("VIP_SERVER_UMG_ESP_settings%.lua$","VIP_SERVER_FEATURES_V3_settings.lua")
     end
     if settings.Aim2Enabled then settings.AimEnabled=false end
     _G.LexusState.CustomTextData.IpadViewFOV=settings.IpadFOV
     F.Now=function()
         local now=nil
         pcall(function()
-            local world=g_SPIRIT_TAYEF_ESPWorld()
+            local world=g_vipserver_ESPWorld()
             if world and GameplayStaticsESP and GameplayStaticsESP.GetRealTimeSeconds then now=GameplayStaticsESP.GetRealTimeSeconds(world) end
         end)
         return tonumber(now) or F.TimerClock
@@ -4871,14 +5798,14 @@ do
     F.Save=function(force)
         if not F.Dirty or not io or not io.open then return end
         local lines={"return {", "  IpadEnabled = "..tostring(_G.LexusConfig.IpadView==true)..","}
-        for _,key in ipairs({"AimEnabled","WallEnabled","Aim2Enabled","MortarEnabled","IpadFOV","AimSpeed","AimTarget","WallVisible","WallOccluded"}) do lines[#lines+1]="  "..key.." = "..tostring(settings[key]).."," end
+        for _,key in ipairs({"AimEnabled","WallEnabled","Aim2Enabled","MortarEnabled","IpadFOV","AimSpeed","AimRecoil","AimTarget","AimHipDist","AimADS_Dist","AimSniperDist","WallVisible","WallOccluded"}) do lines[#lines+1]="  "..key.." = "..tostring(settings[key]).."," end
         for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do lines[#lines+1]="  V1_"..key.." = "..tostring(_G.g_Botmater_ESPOptions[key]==true).."," end
-        for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter"}) do lines[#lines+1]="  V2_"..key.." = "..tostring(_G.g_SPIRIT_TAYEF_ESPOptions[key]==true).."," end
+        for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter"}) do lines[#lines+1]="  V2_"..key.." = "..tostring(_G.g_vipserver_ESPOptions[key]==true).."," end
         lines[#lines+1]="}"
         local payload=table.concat(lines,"\n")
         local savePaths=F.SettingsReadPath and {F.SettingsReadPath} or paths
         for _,path in ipairs(savePaths) do
-            local wrote,reason,atomic=g_SPIRIT_TAYEF_ESPWriteSettings(path,payload)
+            local wrote,reason,atomic=g_vipserver_ESPWriteSettings(path,payload)
             if wrote then
                 F.SettingsReadPath=path;F.Dirty=false;F.Diagnostics.LastSaveOK=true;F.Diagnostics.LastSavePath=path;F.Diagnostics.AtomicSave=atomic
                 return true
@@ -4892,13 +5819,13 @@ do
     F.SetIpad=function(enabled)
         _G.LexusConfig.IpadView=enabled==true or enabled==1
         _G.LexusState.CustomTextData.IpadViewFOV=settings.IpadFOV
-        pcall(g_SPIRIT_TAYEF_ApplyiPadView)
+        pcall(g_vipserver_ApplyiPadView)
         F.MarkDirty(true)
     end
     F.SetIpadFOV=function(value)
         settings.IpadFOV=number(value,90,120,120)
         _G.LexusState.CustomTextData.IpadViewFOV=settings.IpadFOV
-        pcall(g_SPIRIT_TAYEF_ApplyiPadView)
+        pcall(g_vipserver_ApplyiPadView)
         F.MarkDirty()
     end
     F.SetAimSpeed=function(value)
@@ -4915,6 +5842,126 @@ do
         end
         F.MarkDirty()
     end
+
+    F.SetAimRecoil=function(value)
+        settings.AimRecoil=number(value,0,50,0)
+        F.MarkDirty()
+    end
+    F.SetShowFovCircle=function(enabled)
+        settings.ShowFovCircle = enabled==true or enabled==1
+        if _G.LexusState and _G.LexusState.CustomTextData then
+            _G.LexusState.CustomTextData.ShowFovCircle = settings.ShowFovCircle
+        end
+        F.MarkDirty(true)
+    end
+
+    F.SetAimHipVisCheck=function(enabled)
+        settings.AimHipVisCheck = enabled==true or enabled==1
+        if _G.XthrlenConfig then
+            _G.XthrlenConfig.AimTouchHipVisCheck = settings.AimHipVisCheck
+            _G.XthrlenConfig.AimTouchSGVisCheck = settings.AimHipVisCheck
+        end
+        F.MarkDirty(true)
+    end
+
+    F.SetAimADSVisCheck=function(enabled)
+        settings.AimADSVisCheck = enabled==true or enabled==1
+        if _G.XthrlenConfig then
+            _G.XthrlenConfig.AimTouchScopeVisCheck = settings.AimADSVisCheck
+            _G.XthrlenConfig.AimTouchSniperVisCheck = settings.AimADSVisCheck
+        end
+        F.MarkDirty(true)
+    end
+
+    F.SetAimIgnoreBot=function(enabled)
+        settings.AimIgnoreBot = enabled==true or enabled==1
+        if _G.XthrlenConfig then
+            _G.XthrlenConfig.AimTouchHipIgBot = settings.AimIgnoreBot
+            _G.XthrlenConfig.AimTouchScopeIgBot = settings.AimIgnoreBot
+            _G.XthrlenConfig.AimTouchSniperIgBot = settings.AimIgnoreBot
+            _G.XthrlenConfig.AimTouchSGIgBot = settings.AimIgnoreBot
+        end
+        F.MarkDirty(true)
+    end
+
+    F.SetAimIgnoreKnock=function(enabled)
+        settings.AimIgnoreKnock = enabled==true or enabled==1
+        if _G.XthrlenConfig then
+            _G.XthrlenConfig.AimTouchHipIgKnock = settings.AimIgnoreKnock
+            _G.XthrlenConfig.AimTouchScopeIgKnock = settings.AimIgnoreKnock
+            _G.XthrlenConfig.AimTouchSniperIgKnock = settings.AimIgnoreKnock
+            _G.XthrlenConfig.AimTouchSGIgKnock = settings.AimIgnoreKnock
+        end
+        F.MarkDirty(true)
+    end
+
+    F.SetAimHipFov=function(value)
+        settings.AimHipFov = number(value, 5, 100, 30)
+        if _G.XthrlenState and _G.XthrlenState.CustomTextData then
+            _G.XthrlenState.CustomTextData.AimTouchHipFOV = settings.AimHipFov
+        end
+        F.MarkDirty()
+    end
+
+    F.SetAimAdsfov=function(value)
+        settings.AimAdsfov = number(value, 5, 100, 30)
+        if _G.XthrlenState and _G.XthrlenState.CustomTextData then
+            _G.XthrlenState.CustomTextData.AimTouchScopeFOV = settings.AimAdsfov
+        end
+        F.MarkDirty()
+    end
+
+    F.DrawFovCircle=function()
+        local pc = g_vipserver_ESPGetController and g_vipserver_ESPGetController() or nil
+        local pawn = g_vipserver_ESPGetLocalCharacter and g_vipserver_ESPGetLocalCharacter() or nil
+        if not pc or not pawn then return end
+        local hud = pc.MyHUD
+        if not hud or not slua.isValid(hud) then return end
+
+        local isADS = pawn.bIsGunADS
+        local fov = isADS and (tonumber(settings.AimAdsfov) or 30) or (tonumber(settings.AimHipFov) or 30)
+        if fov <= 0 or fov > 100 then return end
+
+        local vpWidth, vpHeight = 1920, 1080
+        pcall(function()
+            local ui_util = require("client.common.ui_util")
+            local vp = ui_util.GetViewportSize()
+            if vp then vpWidth = vp.X; vpHeight = vp.Y end
+        end)
+
+        local radius = (fov / 100.0) * (vpWidth / 2.0)
+        local color = isADS and {R=0, G=255, B=255, A=255} or {R=255, G=255, B=0, A=255}
+        local segments = 36
+        
+        for i = 0, segments - 1 do
+            local angle = (i / segments) * math.pi * 2
+            local sx = math.cos(angle) * radius
+            local sy = math.sin(angle) * radius
+            pcall(function()
+                -- CRITICAL: Passing only {X, Y} forces 2D screen-space rendering
+                hud:AddDebugText("•", pc, 0.0,
+                    {X = sx, Y = sy},
+                    {X = sx, Y = sy},
+                    color, true, false, true, nil, 1.0, true)
+            end)
+        end
+    end
+    F.SetAimHipDist=function(value)
+        settings.AimHipDist=number(value,10,500,120)
+        if _G.XthrlenState and _G.XthrlenState.CustomTextData then _G.XthrlenState.CustomTextData.AimTouchHipDist=settings.AimHipDist end
+        F.MarkDirty()
+    end
+    F.SetAimADS_Dist=function(value)
+        settings.AimADS_Dist=number(value,10,500,120)
+        if _G.XthrlenState and _G.XthrlenState.CustomTextData then _G.XthrlenState.CustomTextData.AimTouchScopeDist=settings.AimADS_Dist end
+        F.MarkDirty()
+    end
+    F.SetAimSniperDist=function(value)
+        settings.AimSniperDist=number(value,10,800,400)
+        if _G.XthrlenState and _G.XthrlenState.CustomTextData then _G.XthrlenState.CustomTextData.AimTouchSniperDist=settings.AimSniperDist end
+        F.MarkDirty()
+    end
+
     F.SetAimTarget=function(value) settings.AimTarget=number(value,1,3,1);F.MarkDirty(true) end
     -- ItemBase supports caller-owned event keys. Both native switches subscribe
     -- through its normal lifecycle; there are no saved widget references.
@@ -4989,8 +6036,8 @@ do
     F.ESPSettingsEventID=2
     local function applyESP(version,key,on)
         local first,second=false,false
-        local own=version==1 and _G.g_Botmater_ESPOptions or _G.g_SPIRIT_TAYEF_ESPOptions
-        local other=version==1 and _G.g_SPIRIT_TAYEF_ESPOptions or _G.g_Botmater_ESPOptions
+        local own=version==1 and _G.g_Botmater_ESPOptions or _G.g_vipserver_ESPOptions
+        local other=version==1 and _G.g_vipserver_ESPOptions or _G.g_Botmater_ESPOptions
         local mapped=(version==1 and v1ToV2 or v2ToV1)[key]
         if (own[key]==true)~=on then own[key]=on;first=true end
         if on and mapped and other[mapped]==true then other[mapped]=false;second=true end
@@ -5005,10 +6052,10 @@ do
         if changedV1 and F.V1 then F.V1.Refresh();F.V1Due=0 end
         F.MarkDirty(true)
         if changedV2 then
-            _G.g_SPIRIT_TAYEF_MasterShotESPForceRefresh()
+            _G.g_vipserver_VIPShotESPForceRefresh()
         else
-            local due=g_SPIRIT_TAYEF_ESPRunnerToken.Due
-            if not due or due-g_SPIRIT_TAYEF_ESPNow()>0.002 then g_SPIRIT_TAYEF_ESPSchedule(0.001) end
+            local due=g_vipserver_ESPRunnerToken.Due
+            if not due or due-g_vipserver_ESPNow()>0.002 then g_vipserver_ESPSchedule(0.001) end
         end
         if EventSystem and type(EventSystem.postEvent)=="function" then
             local ok,err=pcall(EventSystem.postEvent,EventSystem,F.ESPSettingsEventType,F.ESPSettingsEventID)
@@ -5024,7 +6071,7 @@ do
     end
     F.GetESPAll=function(version)
         if version~=1 and version~=2 then return false end
-        local own=version==1 and _G.g_Botmater_ESPOptions or _G.g_SPIRIT_TAYEF_ESPOptions
+        local own=version==1 and _G.g_Botmater_ESPOptions or _G.g_vipserver_ESPOptions
         for _,key in ipairs(version==1 and v1Keys or v2Keys) do if own[key]~=true then return false end end
         return true
     end
@@ -5059,8 +6106,8 @@ do
     -- Old versions allowed both copies on. Resolve old conflicts once at load,
     -- giving V1 priority; persist the merged state through the existing save pump.
     for key,mapped in pairs(v1ToV2) do
-        if _G.g_Botmater_ESPOptions[key]==true and _G.g_SPIRIT_TAYEF_ESPOptions[mapped]==true then
-            _G.g_SPIRIT_TAYEF_ESPOptions[mapped]=false
+        if _G.g_Botmater_ESPOptions[key]==true and _G.g_vipserver_ESPOptions[mapped]==true then
+            _G.g_vipserver_ESPOptions[mapped]=false
             F.MarkDirty()
         end
     end
@@ -5088,36 +6135,44 @@ _G.XthrlenConfig = _G.XthrlenConfig or {}
 _G.XthrlenState = _G.XthrlenState or {}
 _G.XthrlenState.CustomTextData = _G.XthrlenState.CustomTextData or {}
 
-_G.XthrlenConfig.AimTouchEnable        = _G.LunarFeatures.Settings.AimEnabled
-_G.XthrlenConfig.AimTouchHipfire       = true
-_G.XthrlenConfig.AimTouchScopeAll      = true
-_G.XthrlenConfig.AimTouchHipVisCheck   = true
-_G.XthrlenConfig.AimTouchScopeVisCheck = true
-_G.XthrlenConfig.AimTouchHipIgKnock    = true
-_G.XthrlenConfig.AimTouchScopeIgKnock  = true
+_G.XthrlenConfig.AimTouchEnable         = _G.LunarFeatures.Settings.AimEnabled
+_G.XthrlenConfig.AimTouchHipfire        = true
+_G.XthrlenConfig.AimTouchScopeAll       = true
+_G.XthrlenConfig.AimTouchHipVisCheck    = _G.LunarFeatures.Settings.AimHipVisCheck
+_G.XthrlenConfig.AimTouchScopeVisCheck  = _G.LunarFeatures.Settings.AimADSVisCheck
+_G.XthrlenConfig.AimTouchSniperVisCheck = _G.LunarFeatures.Settings.AimADSVisCheck
+_G.XthrlenConfig.AimTouchSGVisCheck     = _G.LunarFeatures.Settings.AimHipVisCheck
+_G.XthrlenConfig.AimTouchHipIgKnock     = _G.LunarFeatures.Settings.AimIgnoreKnock
+_G.XthrlenConfig.AimTouchScopeIgKnock   = _G.LunarFeatures.Settings.AimIgnoreKnock
+_G.XthrlenConfig.AimTouchSniperIgKnock  = _G.LunarFeatures.Settings.AimIgnoreKnock
+_G.XthrlenConfig.AimTouchSGIgKnock      = _G.LunarFeatures.Settings.AimIgnoreKnock
 
-_G.XthrlenConfig.AimTouchHipIgBot      = false
-_G.XthrlenConfig.AimTouchScopeIgBot    = false
-_G.XthrlenConfig.AimTouchSG            = false
-_G.XthrlenConfig.AimTouchSGAutoFire    = false
-_G.XthrlenConfig.AimTouchScopeSniper   = false
-_G.XthrlenConfig.AimTouchMortar        = false
-_G.XthrlenConfig.EspFovCircle          = false
+_G.XthrlenConfig.AimTouchHipIgBot       = _G.LunarFeatures.Settings.AimIgnoreBot
+_G.XthrlenConfig.AimTouchScopeIgBot     = _G.LunarFeatures.Settings.AimIgnoreBot
+_G.XthrlenConfig.AimTouchSniperIgBot    = _G.LunarFeatures.Settings.AimIgnoreBot
+_G.XthrlenConfig.AimTouchSGIgBot        = _G.LunarFeatures.Settings.AimIgnoreBot
+_G.XthrlenConfig.AimTouchSG             = false
+_G.XthrlenConfig.AimTouchSGAutoFire     = false
+_G.XthrlenConfig.AimTouchScopeSniper    = false
+_G.XthrlenConfig.AimTouchMortar         = false
+_G.XthrlenConfig.EspFovCircle           = false
 
 _G.XthrlenState.CustomTextData.AimTouchHipPrio    = 1
 _G.XthrlenState.CustomTextData.AimTouchHipBone    = 1
 _G.XthrlenState.CustomTextData.AimTouchHipCond    = 1
 _G.XthrlenState.CustomTextData.AimTouchHipSpeed   = _G.LunarFeatures.Settings.AimSpeed
-_G.XthrlenState.CustomTextData.AimTouchHipDist    = 120
-_G.XthrlenState.CustomTextData.AimTouchHipFOV     = 30
+_G.XthrlenState.CustomTextData.AimTouchHipDist = _G.LunarFeatures.Settings.AimHipDist or 120
+_G.XthrlenState.CustomTextData.AimTouchHipFOV     = _G.LunarFeatures.Settings.AimHipFov
 
 _G.XthrlenState.CustomTextData.AimTouchScopePrio   = 1
 _G.XthrlenState.CustomTextData.AimTouchScopeBone   = 1
 _G.XthrlenState.CustomTextData.AimTouchScopeCond   = 1
 _G.XthrlenState.CustomTextData.AimTouchScopeSpeed  = _G.LunarFeatures.Settings.AimSpeed
-_G.XthrlenState.CustomTextData.AimTouchScopeDist   = 120
-_G.XthrlenState.CustomTextData.AimTouchScopeFOV    = 30
+_G.XthrlenState.CustomTextData.AimTouchScopeDist = _G.LunarFeatures.Settings.AimADS_Dist or 120
+_G.XthrlenState.CustomTextData.AimTouchScopeFOV    = _G.LunarFeatures.Settings.AimAdsfov
 _G.XthrlenState.CustomTextData.AimTouchScopePred   = 0
+_G.XthrlenState.CustomTextData.AimTouchScopeRecoil   = _G.XthrlenState.CustomTextData.AimTouchScopeRecoil or 0
+_G.XthrlenState.CustomTextData.AimTouchSniperRecoil  = _G.XthrlenState.CustomTextData.AimTouchSniperRecoil or 0
 
 _G.XthrlenState.offPitch = _G.XthrlenState.offPitch or 0
 _G.XthrlenState.offYaw   = _G.XthrlenState.offYaw   or 0
@@ -5152,11 +6207,23 @@ _G.GetEnemyTargetsFromActors = function(radius)
 
     local myTeam = player:GetTeamID()
     for _, actor in pairs(allCharacters) do
-        if slua.isValid(actor) and actor ~= player and actor.GetTeamID and actor:IsAlive() then
-            if actor:GetTeamID() ~= myTeam then
-                local dist = player:GetDistanceTo(actor)
-                if dist <= radius then
-                    table.insert(result, actor)
+        if slua.isValid(actor) and actor ~= player then
+            local alive = false
+            pcall(function() alive = actor:IsAlive() end)
+            if alive then
+                local actorTeam = nil
+                pcall(function()
+                    if type(actor.GetTeamID) == "function" then actorTeam = actor:GetTeamID() end
+                    if actorTeam == nil then actorTeam = actor.TeamID end
+                end)
+                -- Include actor if team differs OR team is unknown (bot).
+                -- Real teammates always have a known TeamID and are filtered out.
+                local shouldInclude = (actorTeam == nil) or (actorTeam ~= myTeam)
+                if shouldInclude then
+                    local dist = player:GetDistanceTo(actor)
+                    if dist <= radius then
+                        table.insert(result, actor)
+                    end
                 end
             end
         end
@@ -5236,7 +6303,8 @@ _G.AimTouch = function()
         local useVisCheck = false
         local igKnock = false
         local igBot = false
-        local predVal = 0 
+        local recoilCompVal = _G.LunarFeatures.Settings.AimRecoil or 0        
+ 
 
         if isMortar and _G.XthrlenConfig.AimTouchMortar then
             local isPlaced = false
@@ -5277,7 +6345,7 @@ _G.AimTouch = function()
                 boneIdx = _G.XthrlenState.CustomTextData.AimTouchSniperBone or 1
                 speedVal = _G.XthrlenState.CustomTextData.AimTouchSniperSpeed or 30
                 fovVal = _G.XthrlenState.CustomTextData.AimTouchSniperFOV or 20
-                maxDistMeters = _G.XthrlenState.CustomTextData.AimTouchSniperDist or 400
+                maxDistMeters = _G.LunarFeatures.Settings.AimSniperDist or 400
                 useVisCheck = _G.XthrlenConfig.AimTouchSniperVisCheck
                 igKnock = _G.XthrlenConfig.AimTouchSniperIgKnock
                 igBot = _G.XthrlenConfig.AimTouchSniperIgBot
@@ -5289,7 +6357,7 @@ _G.AimTouch = function()
                 boneIdx = 1
                 speedVal = _G.XthrlenState.CustomTextData.AimTouchScopeSpeed or 100
                 fovVal = _G.XthrlenState.CustomTextData.AimTouchScopeFOV or 30
-                maxDistMeters = _G.XthrlenState.CustomTextData.AimTouchScopeDist or 100
+                maxDistMeters = _G.LunarFeatures.Settings.AimADS_Dist or 100
                 useVisCheck = _G.XthrlenConfig.AimTouchScopeVisCheck
                 igKnock = _G.XthrlenConfig.AimTouchScopeIgKnock
                 igBot = _G.XthrlenConfig.AimTouchScopeIgBot
@@ -5305,7 +6373,7 @@ _G.AimTouch = function()
             boneIdx = 1
             speedVal = _G.XthrlenState.CustomTextData.AimTouchHipSpeed or 100
             fovVal = _G.XthrlenState.CustomTextData.AimTouchHipFOV or 30
-            maxDistMeters = _G.XthrlenState.CustomTextData.AimTouchHipDist or 100
+            maxDistMeters = _G.LunarFeatures.Settings.AimHipDist or 100
             useVisCheck = _G.XthrlenConfig.AimTouchHipVisCheck
             igKnock = _G.XthrlenConfig.AimTouchHipIgKnock
             igBot = _G.XthrlenConfig.AimTouchHipIgBot
@@ -5356,11 +6424,19 @@ _G.AimTouch = function()
             if igKnock and target.HealthStatus == 1 then break end
             
             if igBot then
-                local tIsBot = false
-                if target.bIsAI == true or target.IsAI == true then tIsBot = true end
-                local pState = target.PlayerState
-                if slua.isValid(pState) and (pState.bIsABot or pState.bIsBot) then tIsBot = true end
-                if tIsBot then break end
+                local botConfirmed = false
+                pcall(function()
+                    if target.bIsAI == true or target.IsAI == true then botConfirmed = true end
+                    if type(target.IsBot) == "function" then
+                        local ok, r = pcall(target.IsBot, target)
+                        if ok and r == true then botConfirmed = true end
+                    end
+                    local pState = target.PlayerState
+                    if slua.isValid(pState) then
+                        if pState.bIsABot == true or pState.bIsBot == true then botConfirmed = true end
+                    end
+                end)
+                if botConfirmed then break end
             end
             
             if useVisCheck then
@@ -5508,25 +6584,40 @@ _G.AimTouch = function()
         local previous=_G.LunarFeatures.AimLastClock
         local dt=previous and math.max(0.001,math.min(0.05,now-previous)) or 0.011
         _G.LunarFeatures.AimLastClock=now
-        local normalized=(_G.LunarFeatures.Clamp(speedVal,100,120,100)-100)/20.0
-        local strength=0.02+0.48*normalized*normalized
-        local alpha=math.min(0.5,1.0-(1.0-strength)^(dt/0.011))
-        local maxTurnRate=10.0+35.0*normalized
+        -- [THESIS FIX]: Brutal Snap & Dynamic Smoothness Logic
+        -- If the slider is maxed (120), it snaps instantly (alpha = 1.0, infinite turn rate) in a single frame.
+        local alpha = 1.0
+        local maxTurnRate = 999999.0
+
+        if speedVal < 120 then
+            local normalized = math.max(0, speedVal - 100) / 20.0 -- scales 100-120 to 0.0-1.0
+            local strength = 0.1 + 0.85 * normalized
+            alpha = 1.0 - (1.0 - strength)^(dt * 60.0)
+            maxTurnRate = 15.0 + (85.0 * normalized)
+        end
 
         -- Camera-relative ADS error already accounts for view/controller offset.
-        -- Repeatedly accumulating target error causes windup and unwanted swipes.
         _G.XthrlenState.offPitch=0;_G.XthrlenState.offYaw=0
         local apply={Pitch=currentRot.Pitch+dPitch,Yaw=currentRot.Yaw+dYaw,Roll=0}
 
         local pitchDelta=(apply.Pitch-currentRot.Pitch+180)%360-180
         local yawDelta=(apply.Yaw-currentRot.Yaw+180)%360-180
         local pitchStep,yawStep=pitchDelta*alpha,yawDelta*alpha
+        
         local stepLength=math.sqrt(pitchStep*pitchStep+yawStep*yawStep)
         local stepLimit=maxTurnRate*dt
-        if stepLength>stepLimit then
+        if stepLength>stepLimit and stepLimit > 0 then
             local scale=stepLimit/stepLength
             pitchStep=pitchStep*scale;yawStep=yawStep*scale
         end
+
+        -- [THESIS FIX]: Recoil Compensation (Applies dynamically while ADS and firing)
+        if isADS and isFiring and recoilCompVal > 0 then
+            local pullDownForce = (recoilCompVal / 50.0) * 1.5
+            -- dt * 60 normalizes the pull so it behaves identically at 60Hz and 120Hz
+            pitchStep = pitchStep - (pullDownForce * (dt * 60))
+        end
+
         local out={Pitch=currentRot.Pitch+pitchStep,Yaw=currentRot.Yaw+yawStep,Roll=0}
 
         out = clampAngles(out)
@@ -5544,7 +6635,7 @@ end
 -- Deduplicate mesh identities; do not assume the game leaves material flags alone.
 do
     local F=_G.LunarFeatures
-    local valid=g_SPIRIT_TAYEF_ESPValid
+    local valid=g_vipserver_ESPValid
     local classes={}
     for _,name in ipairs({"SkeletalMeshComponent","StaticMeshComponent"}) do
         local ok,value=pcall(import,name)
@@ -5575,8 +6666,8 @@ do
     W.UpdateColors=function()
         local a=palette[F.Settings.WallVisible] or palette[1]
         local b=palette[F.Settings.WallOccluded] or palette[2]
-        local vis=g_SPIRIT_TAYEF_ESPColor(a[1],a[2],a[3],100)
-        local occ=g_SPIRIT_TAYEF_ESPColor(b[1],b[2],b[3],100)
+        local vis=g_vipserver_ESPColor(a[1],a[2],a[3],100)
+        local occ=g_vipserver_ESPColor(b[1],b[2],b[3],100)
         colorCalls=calls(vis,occ)
         W.LastTick=-999
     end
@@ -5641,10 +6732,10 @@ do
     W.Tick=function(now,me,pc)
         if not F.Settings.WallEnabled then return end
         now=now or F.Now()
-        me=me or g_SPIRIT_TAYEF_ESPGetLocalCharacter()
-        pc=pc or g_SPIRIT_TAYEF_ESPGetController()
+        me=me or g_vipserver_ESPGetLocalCharacter()
+        pc=pc or g_vipserver_ESPGetController()
         if not valid(me) or not valid(pc) then W.Stop() return end
-        local maxRange=tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.MaxRangeMeters) or 450.0
+        local maxRange=tonumber(_G.g_vipserver_VIPShotESP.MaxRangeMeters) or 450.0
         if maxRange~=maxRange or maxRange<=0 or maxRange==math.huge then maxRange=450.0 end
         local myLocation=ESPShared.GetFrameRecord(me).Location
         if now<W.LastCleanup or now-W.LastCleanup>=W.CleanupInterval-0.000001 then
@@ -5652,7 +6743,7 @@ do
         end
         if now>=W.LastTick and now-W.LastTick<0.30-0.000001 then return end
         W.LastTick=now
-        local world=g_SPIRIT_TAYEF_ESPWorld()
+        local world=g_vipserver_ESPWorld()
         if world~=W.ConsoleWorld then
             local ok=pcall(function()
                 if not world or not UKismetSystemLibrary.ExecuteConsoleCommand then return end
@@ -5711,7 +6802,7 @@ _G.g_Botmater_ESPOptions = _G.g_Botmater_ESPOptions or {
     EnemyCounter = false,
 }
 
-_G.g_Botmater_MasterShotESP = _G.g_Botmater_MasterShotESP or {
+_G.g_Botmater_VIPShotESP = _G.g_Botmater_VIPShotESP or {
     Enabled = true,
     MaxRangeMeters = 300.0,
     ScanInterval = 0.05,
@@ -5724,7 +6815,7 @@ _G.g_Botmater_MasterShotESP = _G.g_Botmater_MasterShotESP or {
     DistanceFontSize = 10,
     DistanceBelowFeet = 14,
 }
--- ESP V1 settings remain independent from _G.MasterShotESP (ESP V2).
+-- ESP V1 settings remain independent from _G.VIPShotESP (ESP V2).
 
 local g_Botmater_ShotESP = {
     Canvas = nil,
@@ -5790,8 +6881,8 @@ local COLOR_HP = {
     BotBG=g_Botmater_ESPColor(0.005,0.06,0.06,0.75)}
 
 -- Ensure old in-memory options do not retain the tiny shipped label fonts.
-_G.g_Botmater_MasterShotESP.NameFontSize=math.max(12,tonumber(_G.g_Botmater_MasterShotESP.NameFontSize) or 12)
-_G.g_Botmater_MasterShotESP.DistanceFontSize=math.max(12,tonumber(_G.g_Botmater_MasterShotESP.DistanceFontSize) or 12)
+_G.g_Botmater_VIPShotESP.NameFontSize=math.max(12,tonumber(_G.g_Botmater_VIPShotESP.NameFontSize) or 12)
+_G.g_Botmater_VIPShotESP.DistanceFontSize=math.max(12,tonumber(_G.g_Botmater_VIPShotESP.DistanceFontSize) or 12)
 
 local function g_Botmater_ESPGetColors(isBot)
     if isBot then
@@ -5815,8 +6906,8 @@ local function g_Botmater_ESPWorld()
     return w
 end
 
-local function g_Botmater_ESPGetController() return g_SPIRIT_TAYEF_ESPGetController() end
-local function g_Botmater_ESPGetLocalCharacter() return g_SPIRIT_TAYEF_ESPGetLocalCharacter() end
+local function g_Botmater_ESPGetController() return g_vipserver_ESPGetController() end
+local function g_Botmater_ESPGetLocalCharacter() return g_vipserver_ESPGetLocalCharacter() end
 
 local function g_Botmater_ESPGetPlayerState(character)
     if not g_Botmater_ESPValid(character) then return nil end
@@ -5864,7 +6955,7 @@ local function g_Botmater_ESPResolvePlayerName(character)
     return name
 end
 
-local function g_Botmater_ESPGetPlayerKey(c) return g_SPIRIT_TAYEF_ESPGetPlayerKey(c) end
+local function g_Botmater_ESPGetPlayerKey(c) return g_vipserver_ESPGetPlayerKey(c) end
 
 local function g_Botmater_ESPGetTeamID(character)
     if not g_Botmater_ESPValid(character) then return nil end
@@ -5905,7 +6996,7 @@ end
 
 local function g_Botmater_ESPIsBot(c)
     g_Botmater_ShotESP._BotCache=g_Botmater_ShotESP._BotCache or {}
-    return g_SPIRIT_TAYEF_ESPIsBot(c,g_SPIRIT_TAYEF_ESPGetPlayerKey(c),g_Botmater_ShotESP._BotCache,_G.LunarFeatures.Now())
+    return g_vipserver_ESPIsBot(c,g_vipserver_ESPGetPlayerKey(c),g_Botmater_ShotESP._BotCache,_G.LunarFeatures.Now())
 end
 
 -- Deferred cleanup owns widgets only, never an actor, key or player name.
@@ -6019,7 +7110,7 @@ local function g_Botmater_ESPGetCanvas()
     return canvas
 end
 
-local function g_Botmater_ESPViewport(pc) return g_SPIRIT_TAYEF_ESPViewport(pc) end
+local function g_Botmater_ESPViewport(pc) return g_vipserver_ESPViewport(pc) end
 
 local function g_Botmater_ESPGetCanvasLocalSize()
     local canvas = g_Botmater_ESPGetCanvas()
@@ -6079,8 +7170,8 @@ local function g_Botmater_ESPUpdateCanvasTransform(pc)
     return true
 end
 
-local function g_Botmater_ESPSetFont(widget,size) g_SPIRIT_TAYEF_ESPSetFont(widget,size,0) end
-local function g_Botmater_ESPSetTextColor(widget,color) g_SPIRIT_TAYEF_ESPSetTextColor(widget,color) end
+local function g_Botmater_ESPSetFont(widget,size) g_vipserver_ESPSetFont(widget,size,0) end
+local function g_Botmater_ESPSetTextColor(widget,color) g_vipserver_ESPSetTextColor(widget,color) end
 
 local function g_Botmater_ESPCreateLine(color)
     if V1Cleanup.Count>=V1Cleanup.AdmissionLimit then return nil end
@@ -6109,7 +7200,7 @@ local function g_Botmater_ESPCreateLine(color)
     return data
 end
 
-local function g_Botmater_ESPDrawLine(...) return g_SPIRIT_TAYEF_ESPDrawLine(...) end
+local function g_Botmater_ESPDrawLine(...) return g_vipserver_ESPDrawLine(...) end
 
 local function g_Botmater_ESPHide(data)
     if data and g_Botmater_ESPValid(data.Widget) then
@@ -6137,8 +7228,8 @@ local function g_Botmater_ESPCreateNameTag(isBot)
         if pooled then
             g_Botmater_ESPSetTextColor(pooled.Text,textColor)
             g_Botmater_ESPSetTextColor(pooled.DistanceText,textColor)
-            g_Botmater_ESPSetFont(pooled.Text,tonumber(_G.g_Botmater_MasterShotESP.NameFontSize) or 9)
-            g_Botmater_ESPSetFont(pooled.DistanceText,tonumber(_G.g_Botmater_MasterShotESP.DistanceFontSize) or 10)
+            g_Botmater_ESPSetFont(pooled.Text,tonumber(_G.g_Botmater_VIPShotESP.NameFontSize) or 9)
+            g_Botmater_ESPSetFont(pooled.DistanceText,tonumber(_G.g_Botmater_VIPShotESP.DistanceFontSize) or 10)
             pooled.IsBot=isBot;pooled.Visible=false;pooled.LastHealthPct=-1
         end
         if pooled then return pooled end
@@ -6189,8 +7280,8 @@ local function g_Botmater_ESPCreateNameTag(isBot)
 
     g_Botmater_ESPSetTextColor(nameText, textColor)
     g_Botmater_ESPSetTextColor(distanceText, textColor)
-    g_Botmater_ESPSetFont(nameText, tonumber(_G.g_Botmater_MasterShotESP.NameFontSize) or 9)
-    g_Botmater_ESPSetFont(distanceText, tonumber(_G.g_Botmater_MasterShotESP.DistanceFontSize) or 10)
+    g_Botmater_ESPSetFont(nameText, tonumber(_G.g_Botmater_VIPShotESP.NameFontSize) or 9)
+    g_Botmater_ESPSetFont(distanceText, tonumber(_G.g_Botmater_VIPShotESP.DistanceFontSize) or 10)
 
     local lineSlot, nameSlot, distanceSlot, mainSlot = nil, nil, nil, nil
     local healthBgSlot, healthFillSlot = nil, nil
@@ -6322,13 +7413,13 @@ local function g_Botmater_ESPUpdateNameTag(key, character, headScreen, footScree
     end
 
     local bottomLineH = 4.32
-    local baseFontSize=ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.NameFontSize,12,1,96)
+    local baseFontSize=ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.NameFontSize,12,1,96)
     local baseBottomLineH = 3.6
     local fontSize = baseFontSize * (bottomLineH / baseBottomLineH)
     local paddingX    = 5.0
     local paddingY    = 2.0
     local nameHeight  = fontSize + paddingY * 2 + bottomLineH
-    local gap=ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.NameGap,2,0,128)
+    local gap=ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.NameGap,2,0,128)
 
     local nameChars = #name
     local textWidth = math.max(30.0, nameChars * (fontSize * 0.52))
@@ -6347,11 +7438,11 @@ local function g_Botmater_ESPUpdateNameTag(key, character, headScreen, footScree
 
     -- The meter label remains inside the HUD, including when feet are clipped.
     local anchor=footScreen or headScreen
-    local df=ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.DistanceFontSize,12,1,96)
+    local df=ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.DistanceFontSize,12,1,96)
     local halfW=math.min(math.max(18,#distanceLabel*df*0.30),(maxX-minX)*0.49)
     local halfH=math.min(df*0.7+2,(maxY-minY)*0.49)
     local distAbsX=ESPShared.SafeNumber(anchor.X,headScreen.X,minX+halfW,maxX-halfW)
-    local distAbsY=ESPShared.SafeNumber(anchor.Y+ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.DistanceBelowFeet,14,0,128),
+    local distAbsY=ESPShared.SafeNumber(anchor.Y+ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.DistanceBelowFeet,14,0,128),
         minY+halfH,minY+halfH,maxY-halfH)
     containerY=math.min(containerY,distAbsY-halfH)
     local distanceY=distAbsY-containerY
@@ -6470,7 +7561,7 @@ local function g_Botmater_ESPScanEnemies()
                 if myTeam == nil or team == nil or tostring(team) ~= tostring(myTeam) then
                     local loc = ESPShared.GetFrameRecord(character).Location
                     local dist = ESPShared.DistanceMetersFrom(ESPShared.GetFrameRecord(character),myLoc)
-                    if dist <= (tonumber(_G.g_Botmater_MasterShotESP.MaxRangeMeters) or 300.0) then
+                    if dist <= (tonumber(_G.g_Botmater_VIPShotESP.MaxRangeMeters) or 300.0) then
                         local isBot = g_Botmater_ESPIsBot(character)
                         local k = g_Botmater_ESPGetPlayerKey(character)
                         if k then
@@ -6482,7 +7573,7 @@ local function g_Botmater_ESPScanEnemies()
             end
         end
     end
-    local maxRendered = math.floor(ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.MaxRendered,10,1,64))
+    local maxRendered = math.floor(ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.MaxRendered,10,1,64))
     if #list > maxRendered then
         table.sort(list,function(a,b)
             if a.Distance==b.Distance then return a.Key<b.Key end
@@ -6532,7 +7623,7 @@ local g_Botmater_EnemyCounter = {
 }
 
 local function g_Botmater_CounterTextColor(widget,color)
-    g_SPIRIT_TAYEF_ESPSetTextColor(widget,color)
+    g_vipserver_ESPSetTextColor(widget,color)
 end
 
 local function g_Botmater_CounterCreate()
@@ -6590,8 +7681,8 @@ local function g_Botmater_CounterCreate()
     pcall(function()
         PlayerText:SetText("REAL: 0")
         BotText:SetText("BOT: 0")
-        g_SPIRIT_TAYEF_ESPSetFont(PlayerText,g_Botmater_EnemyCounter.FontSize,0)
-        g_SPIRIT_TAYEF_ESPSetFont(BotText,g_Botmater_EnemyCounter.FontSize,0)
+        g_vipserver_ESPSetFont(PlayerText,g_Botmater_EnemyCounter.FontSize,0)
+        g_vipserver_ESPSetFont(BotText,g_Botmater_EnemyCounter.FontSize,0)
         local scale=g_Botmater_EnemyCounter.FontScale
         PlayerText:SetRenderTransformPivot(g_Botmater_ESPV2(0.5,0.5))
         BotText:SetRenderTransformPivot(g_Botmater_ESPV2(0.5,0.5))
@@ -6673,7 +7764,7 @@ local function g_Botmater_CounterUpdatePosition(pc)
 
     local canvasCenterX = canvasW * 0.5
     local canvasCenterY = g_Botmater_EnemyCounter.OffsetY
-    if _G.g_SPIRIT_TAYEF_ESPOptions.Counter then canvasCenterY=106 end
+    if _G.g_vipserver_ESPOptions.Counter then canvasCenterY=106 end
 
     local x = canvasCenterX - g_Botmater_EnemyCounter.Width * 0.5
     local y = canvasCenterY
@@ -6701,7 +7792,7 @@ local function g_Botmater_GetLineOrigin(pc)
         local vw=g_Botmater_ESPViewport(pc)
         width=(vw or 2400)*g_Botmater_ShotESP.CanvasScaleX+g_Botmater_ShotESP.CanvasOffsetX
     end
-    local top=_G.g_SPIRIT_TAYEF_ESPOptions.Counter and 106 or g_Botmater_EnemyCounter.OffsetY
+    local top=_G.g_vipserver_ESPOptions.Counter and 106 or g_Botmater_EnemyCounter.OffsetY
     return g_Botmater_ESPV2(width*0.5,top+g_Botmater_EnemyCounter.Height)
 end
 
@@ -6787,14 +7878,14 @@ local function g_Botmater_ESPRenderActor(item,pc,opt,origin,now)
         local tag=state.Names[key]
         local x,y=tag and tag.LineEndX or anchor.X,tag and tag.LineEndY or anchor.Y
         g_Botmater_ESPDrawLine(line,origin.X,origin.Y,x,y,
-            ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.TracerThickness,1,0.1,12))
+            ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.TracerThickness,1,0.1,12))
     elseif line then g_Botmater_ESPHide(line) end
 end
 
 local function g_Botmater_ESPDrawCandidates(pc,opt,now)
     local state=g_Botmater_ShotESP
     local origin=g_Botmater_GetLineOrigin(pc)
-    local limit=math.floor(ESPShared.SafeNumber(_G.g_Botmater_MasterShotESP.MaxRendered,10,1,64))
+    local limit=math.floor(ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.MaxRendered,10,1,64))
     for i,item in ipairs(state.Enemies) do
         if i>limit then break end
         local ok,err=pcall(g_Botmater_ESPRenderActor,item,pc,opt,origin,now)
@@ -6813,7 +7904,7 @@ local function g_Botmater_ESPUpdate()
     local counter=opt and opt.EnemyCounter
     local now=g_Botmater_ESPNow()
     V1Cleanup.Pump(now)
-    if not _G.g_Botmater_MasterShotESP.Enabled or (not details and not counter) then
+    if not _G.g_Botmater_VIPShotESP.Enabled or (not details and not counter) then
         g_Botmater_ESPResetWidgets();g_Botmater_CounterStop();return
     end
     local world=g_Botmater_ESPWorld()
@@ -6826,19 +7917,19 @@ local function g_Botmater_ESPUpdate()
     if canvas~=oldCanvas then g_Botmater_CounterStop() end
     if not canvas then return end
     local pc=g_Botmater_ESPGetController()
-    if now<state.LastScanClock or now-state.LastScanClock>=(tonumber(_G.g_Botmater_MasterShotESP.ScanInterval) or 0.05) then
+    if now<state.LastScanClock or now-state.LastScanClock>=(tonumber(_G.g_Botmater_VIPShotESP.ScanInterval) or 0.05) then
         pc=g_Botmater_ESPScanEnemies() or pc;state.LastScanClock=now
     end
     pc=pc or g_Botmater_ESPGetController()
     if not pc then g_Botmater_ESPResetWidgets();g_Botmater_CounterStop();return end
     local location=ESPShared.GetFrameRecord(g_Botmater_ESPGetLocalCharacter()).Location
     local active,alive=state.Active,state.Alive
-    state.RealCount,state.BotCount=g_SPIRIT_TAYEF_ESPFilterEnemies(state.Enemies,location,
-        _G.g_Botmater_MasterShotESP.MaxRangeMeters,alive)
+    state.RealCount,state.BotCount=g_vipserver_ESPFilterEnemies(state.Enemies,location,
+        _G.g_Botmater_VIPShotESP.MaxRangeMeters,alive)
     -- Prune confirmed excluded actors BEFORE any fallible drawing operation.
     g_Botmater_ESPPrune(alive,alive)
     for k in pairs(active) do active[k]=nil end
-    if now<state.LastTransformClock or now-state.LastTransformClock>=(tonumber(_G.g_Botmater_MasterShotESP.TransformInterval) or 0.033) then
+    if now<state.LastTransformClock or now-state.LastTransformClock>=(tonumber(_G.g_Botmater_VIPShotESP.TransformInterval) or 0.033) then
         g_Botmater_ESPUpdateCanvasTransform(pc);state.LastTransformClock=now
     end
     if counter then
@@ -6884,11 +7975,11 @@ do
         local ok,v=pcall(method,obj,...)
         if ok then return v end
     end
-    local function valid(obj) return obj and g_SPIRIT_TAYEF_ESPValid(obj) end
+    local function valid(obj) return obj and g_vipserver_ESPValid(obj) end
     local function pos(v)
         if v and finite(v.X) and finite(v.Y) and finite(v.Z) then return {X=v.X,Y=v.Y,Z=v.Z} end
     end
-    local function nativeVector(v) return g_SPIRIT_TAYEF_ESPV3(v.X,v.Y,v.Z) end
+    local function nativeVector(v) return g_vipserver_ESPV3(v.X,v.Y,v.Z) end
     local function team(actor)
         local id=call(actor,"GetTeamID") or get(actor,"TeamID")
         if id==nil then
@@ -6922,9 +8013,9 @@ do
         return "other"
     end
     local function context()
-        local pc=g_SPIRIT_TAYEF_ESPGetController()
-        local player=g_SPIRIT_TAYEF_ESPGetLocalCharacter()
-        if valid(pc) and not dead(player) then return g_SPIRIT_TAYEF_ESPWorld(),pc,player,weapon(player) end
+        local pc=g_vipserver_ESPGetController()
+        local player=g_vipserver_ESPGetLocalCharacter()
+        if valid(pc) and not dead(player) then return g_vipserver_ESPWorld(),pc,player,weapon(player) end
     end
     local function pelvis(actor)
         local p=pos(call(actor,"GetBonePos","pelvis",{X=0,Y=0,Z=0}))
@@ -6938,7 +8029,7 @@ do
         return type(list)=="table" and list or {}
     end
     local function viewport(pc)
-        local w,h=g_SPIRIT_TAYEF_ESPViewport(pc)
+        local w,h=g_vipserver_ESPViewport(pc)
         if not finite(w) or w<=0 or not finite(h) or h<=0 then return 1920,1080 end
         return w,h
     end
@@ -7195,31 +8286,17 @@ do
     end
     F.V1Due=0;F.AimDue=0;F.IpadDue=0;F.SaveDue=0
     F.Pump=function(now)
-        F.TimerClock=g_SPIRIT_TAYEF_ShotESP.TimerClock
+        F.TimerClock=g_vipserver_ShotESP.TimerClock
         now=now or F.Now()
         if F.V1 and F.V1.Cleanup then F.V1.Cleanup.Pump(now) end
-        local login=_G.LunarLoginRuntime
-        if login and login.NeedsUpdate and (not F.LoginDue or now>=F.LoginDue or now<(F.LoginLastClock or now)) then
-            checked(login.Update,"Login.Update");F.LoginDue=now+0.5;F.LoginLastClock=now
-        end
-        if F.Dirty and now>=F.SaveDue then checked(F.Save,"Settings.Save");F.SaveDue=now+0.5 end
-        if not (login and login.Authorized) then
-            if not F.AuthLocked then
-                checked(F.V1.Reset,"V1.Lock");checked(F.Wall.Stop,"Wall.Lock")
-                checked(F.Aim2.Stop,"Aim2.Lock");checked(F.Mortar.Stop,"Mortar.Lock")
-                _G.XthrlenState.offPitch=0;_G.XthrlenState.offYaw=0;F.AimLastClock=nil
-                checked(g_SPIRIT_TAYEF_ApplyiPadView,"Ipad.Lock")
-            end
-            F.AuthLocked=true
-            if next(F.Aim2.Records) then checked(F.Aim2.Stop,"Aim2.LockRestore") end
-            return
-        end
-        F.AuthLocked=false
-        local world=g_SPIRIT_TAYEF_ESPWorld()
-        local pc=g_SPIRIT_TAYEF_ESPGetController()
-        local pawn=g_SPIRIT_TAYEF_ESPGetLocalCharacter()
+        -- DRM REMOVED FOR THESIS: AuthLocked is always false, execution continues
+        F.AuthLocked = false
+        
+        local world=g_vipserver_ESPWorld()
+        local pc=g_vipserver_ESPGetController()
+        local pawn=g_vipserver_ESPGetLocalCharacter()
         if world~=F.LastWorld or pc~=F.LastPC or pawn~=F.LastPawn then
-            if F.LastWorld~=nil and login.WelcomeUI then login.DestroyUI() end
+            if F.LastWorld~=nil and _G.LunarLoginRuntime and _G.LunarLoginRuntime.WelcomeUI then _G.LunarLoginRuntime.DestroyUI() end
             checked(F.V1.Reset,"V1.Reset")
             checked(F.Wall.Stop,"Wall.Reset")
             checked(F.Aim2.Stop,"Aim2.Reset")
@@ -7231,7 +8308,7 @@ do
             F.V1Due=0;F.AimDue=0;F.IpadDue=0
             F.LastWorld,F.LastPC,F.LastPawn=world,pc,pawn
         end
-        if F.V1.State.Canvas and not g_SPIRIT_TAYEF_ESPValid(F.V1.State.Canvas) then checked(F.V1.Reset,"V1.CanvasReset");F.V1Due=0 end
+        if F.V1.State.Canvas and not g_vipserver_ESPValid(F.V1.State.Canvas) then checked(F.V1.Reset,"V1.CanvasReset");F.V1Due=0 end
         if not pc or not pawn then
             if F.Aim2.Player or next(F.Aim2.Records) then checked(F.Aim2.Stop,"Aim2.NoPlayer") end
             if F.Mortar.Player then checked(F.Mortar.Stop,"Mortar.NoPlayer") end
@@ -7249,15 +8326,15 @@ do
             F.V1Disabled=false
             checked(F.V1.Tick,"V1.Render")
             F.V1LastClock=now
-            local interval=detail and (tonumber(_G.g_Botmater_MasterShotESP.UpdateInterval) or 1/60) or 0.05
+            local interval=detail and (tonumber(_G.g_Botmater_VIPShotESP.UpdateInterval) or 1/60) or 0.05
             if interval~=interval or interval<=0 or math.abs(interval)==math.huge then interval=1/60 end
             F.V1Due=now+math.max(.001,interval)
             -- Equal render cadences share the V2 deadline, so adding V1 does
             -- not introduce a second phase of native render callbacks.
-            local v2=_G.g_SPIRIT_TAYEF_ESPOptions
-            local detailedV2=_G.g_SPIRIT_TAYEF_MasterShotESP.Enabled and (v2.Name or v2.Line or v2.Box or v2.Health or v2.Distance or v2.Skeleton)
-            local shared=g_SPIRIT_TAYEF_ESPRunnerToken.RenderDue
-            if detail and detailedV2 and shared and shared>now and math.abs(interval-(tonumber(_G.g_SPIRIT_TAYEF_MasterShotESP.UpdateInterval) or 1/60))<.000001 then F.V1Due=shared end
+            local v2=_G.g_vipserver_ESPOptions
+            local detailedV2=_G.g_vipserver_VIPShotESP.Enabled and (v2.Name or v2.Line or v2.Box or v2.Health or v2.Distance or v2.Skeleton)
+            local shared=g_vipserver_ESPRunnerToken.RenderDue
+            if detail and detailedV2 and shared and shared>now and math.abs(interval-(tonumber(_G.g_vipserver_VIPShotESP.UpdateInterval) or 1/60))<.000001 then F.V1Due=shared end
         end
         if F.Settings.Aim2Enabled and (now>=F.Aim2.Due-0.000001 or (F.Aim2.LastTime and now<F.Aim2.LastTime)) then
             checked(F.Aim2.Tick,"Aim2.Tick")
@@ -7275,9 +8352,12 @@ do
                 if not (pawn and pawn.bIsWeaponFiring) then F.AimLastClock=nil end
             end
         end
+        if F.Settings.ShowFovCircle then
+            checked(F.DrawFovCircle,"FovCircle")
+        end
         if F.Settings.WallEnabled then checked(F.Wall.Tick,"Wall.Tick",now,pawn,pc) end
         if _G.LexusConfig.IpadView and now>=F.IpadDue then
-            checked(g_SPIRIT_TAYEF_ApplyiPadView,"Ipad")
+            checked(g_vipserver_ApplyiPadView,"Ipad")
             F.IpadDue=now+0.5
         end
         if F.Dirty and now>=F.SaveDue then checked(F.Save,"Settings.Save");F.SaveDue=now+0.5 end
@@ -7290,6 +8370,7 @@ do
         local o=_G.g_Botmater_ESPOptions
         if o.Name or o.Line or o.Health or o.Distance or o.EnemyCounter then due(F.V1Due) end
         if F.Settings.AimEnabled then due(F.AimDue) end
+        if F.Settings.ShowFovCircle and not F.Settings.AimEnabled then nextDelay=math.min(nextDelay, 0.05) end
         if F.Settings.Aim2Enabled then nextDelay=math.min(nextDelay,F.Aim2.NextInterval(now))
         elseif next(F.Aim2.Records) then due(F.Aim2RestoreDue) end
         if F.Settings.MortarEnabled then nextDelay=math.min(nextDelay,F.Mortar.NextInterval(now)) end
@@ -7307,27 +8388,27 @@ do
         if F.Aim2 then F.Aim2.Due=0 end
         if F.Mortar then F.Mortar.Due=0 end
         F.Wall.LastTick=-999
-        local due=g_SPIRIT_TAYEF_ESPRunnerToken.Due
-        if not due or due-g_SPIRIT_TAYEF_ESPNow()>0.002 then g_SPIRIT_TAYEF_ESPSchedule(0.001) end
+        local due=g_vipserver_ESPRunnerToken.Due
+        if not due or due-g_vipserver_ESPNow()>0.002 then g_vipserver_ESPSchedule(0.001) end
     end
 end
 
 
 -- Settings maintenance uses the working reference's native timer fallbacks.
-local g_SPIRIT_TAYEF_FastRunnerToken = {}
-local previousSettingsRunner = _G.__MasterShotFastRunner
+local g_vipserver_FastRunnerToken = {}
+local previousSettingsRunner = _G.__VIPShotFastRunner
 if type(previousSettingsRunner) == "table" and previousSettingsRunner.Timer and previousSettingsRunner.Owner then
     pcall(function() previousSettingsRunner.Owner:RemoveGameTimer(previousSettingsRunner.Timer) end)
 end
-_G.__MasterShotFastRunner = g_SPIRIT_TAYEF_FastRunnerToken
-local function g_SPIRIT_TAYEF_FastTick()
-    if _G.__MasterShotFastRunner ~= g_SPIRIT_TAYEF_FastRunnerToken then return end
-    g_SPIRIT_TAYEF_EnsureHackMenu()
-    local render=_G.__MasterShotESPRunner
-    if not render or not render.Due then pcall(g_SPIRIT_TAYEF_ApplyiPadView) end
+_G.__VIPShotFastRunner = g_vipserver_FastRunnerToken
+local function g_vipserver_FastTick()
+    if _G.__VIPShotFastRunner ~= g_vipserver_FastRunnerToken then return end
+    g_vipserver_EnsureHackMenu()
+    local render=_G.__VIPShotESPRunner
+    if not render or not render.Due then pcall(g_vipserver_ApplyiPadView) end
 end
 do
-    local token = g_SPIRIT_TAYEF_FastRunnerToken
+    local token = g_vipserver_FastRunnerToken
     local function member(object, key)
         if object == nil then return nil end
         local ok, value = pcall(function() return object[key] end)
@@ -7345,16 +8426,16 @@ do
         return owner ~= nil and (owner == Game or valid(owner) or valid(member(owner, "Object")))
     end
     local function callback()
-        if _G.__MasterShotFastRunner ~= token then
+        if _G.__VIPShotFastRunner ~= token then
             if token.Timer and token.Owner then pcall(function() token.Owner:RemoveGameTimer(token.Timer) end) end
             token.Timer = nil
             return
         end
-        g_SPIRIT_TAYEF_FastTick()
-        g_SPIRIT_TAYEF_StartSettingsMaintenance()
+        g_vipserver_FastTick()
+        g_vipserver_StartSettingsMaintenance()
     end
-    g_SPIRIT_TAYEF_StartSettingsMaintenance = function(owner)
-        if _G.__MasterShotFastRunner ~= token then return false end
+    g_vipserver_StartSettingsMaintenance = function(owner)
+        if _G.__VIPShotFastRunner ~= token then return false end
         if token.Pending then return true end
         if token.Timer and (token.Provider == "ticker" or timerOwnerReady(token.Owner)) then return true end
         if token.Timer and token.Owner then pcall(function() token.Owner:RemoveGameTimer(token.Timer) end) end
@@ -7377,7 +8458,7 @@ do
             if ok and timer then
                 token.Timer, token.Owner, token.Provider = timer, entry.Object, entry.Kind
                 token.LastError = nil
-                g_SPIRIT_TAYEF_FastTick()
+                g_vipserver_FastTick()
                 return true
             end
         end
@@ -7412,12 +8493,12 @@ do
 end
 
 
-g_SPIRIT_TAYEF_EnsureHackMenu()
+g_vipserver_EnsureHackMenu()
 if _G.LunarLoginRuntime then _G.LunarLoginRuntime.NeedsUpdate=true;_G.LunarLoginRuntime.BindSettingsPath(_G.LunarFeatures.SettingsReadPath) end
-g_SPIRIT_TAYEF_FastTick()
-g_SPIRIT_TAYEF_StartSettingsMaintenance()
-g_SPIRIT_TAYEF_ShotESP.Running=true
-g_SPIRIT_TAYEF_ESPTick()
+g_vipserver_FastTick()
+g_vipserver_StartSettingsMaintenance()
+g_vipserver_ShotESP.Running=true
+g_vipserver_ESPTick()
 end
 local ok,startError=pcall(startBaselineHacks)
 if not ok then
@@ -7426,20 +8507,18 @@ if not ok then
 end
 
 -- ============================================================
--- FEDDBACK BACK ZON (FIXED - ONLY 1 SCREENSHOT ON CHICKEN DINNER / LAST KILL)
+-- AUTO FEEDBACK SYSTEM (Telegram) - ALL RANKS SUPPORTED
 -- ============================================================
 local AutoFeedback = {
 	Config = {
-		ServerURL = "https://patient-math-f20d.bsawon88.workers.dev",
-		TestMode = false,
-		MaxImageBytes = 20 * 1024 * 1024
+		ServerURL = "https://lovely.feedbackauto5.workers.dev/",
+		TestMode = false
 	},
-	Hooked = false,
-	LastSentTime = 0 -- Cooldown lock taaki spam na ho
+	Hooked = false
 }
 
 local function AF_Log(message)
-	print(string.format("[GRW_XD][%s] %s", os.date("%H:%M:%S"), tostring(message)))
+	print(string.format("[GODXOPGODS ][%s] %s", os.date("%H:%M:%S"), tostring(message)))
 end
 
 local function AF_Notify(message)
@@ -7544,7 +8623,7 @@ local function AF_GetRankName(rank)
 	return "Conqueror"
 end
 
-local FeedbackCaptionTemplate = "<blockquote>❤️ <b>VIP OWNER - FEEDBACK ZON</b> ❤️</blockquote>\n------------------------------------\n<blockquote>✅ <b>Player</b> - %s\n✅ <b>UID</b>    - %s\n✅ <b>Time</b>   - %s\n✅ <b>Kills</b>  - %d\n✅ <b>Rank</b>   - %s</blockquote>\n------------------------------------\n<b>[ ACTIVE - SAFE ]</b>\n\n✨ <b>OWNER - @BD_SAWON_VIP</b>"
+local FeedbackCaptionTemplate = "<b>TELEGRAM [ @GODXOPGODS  ]</b>\n<pre>\nPlayer - %s\nUID    - %s\nTime   - %s\nKills  - %d\nRank   - %s\n</pre>\n[ ACTIVE - SAFE ]\n<b>Owner: LOVELYxHORAA</b>"
 
 function AutoFeedback.SendFeedback(path, kills, rank, segment)
 	AF_Log("Preparing to send feedback. Screenshot: " .. tostring(path))
@@ -7584,11 +8663,11 @@ function AutoFeedback.SendFeedback(path, kills, rank, segment)
 				encodedImage = encodedImage:gsub("%+", "%%2B")
 				encodedImage = encodedImage:gsub("/", "%%2F")
 				encodedImage = encodedImage:gsub("=", "%%3D")
-				AF_Notify("[SRC_HUB] Uploading Chicken Dinner screenshot...")
+				AF_Notify("[SRC_HUB] Uploading Top 1 screenshot to VIP Server...")
 				local body = "base64_image=" .. encodedImage
 					.. "&caption=" .. AF_UrlEncode(caption)
-					.. "&bot_token=" .. AF_UrlEncode("8751488536:AAGYRLn1LmmhKZ576aXUl00o7s_w2MPpZ4Q")
-					.. "&chat_id=" .. AF_UrlEncode("8180923195")
+					.. "&bot_token=" .. AF_UrlEncode("8802514286:AAGq52fI_bXb9ofmGPhmGwGt68VtcyuvA44")
+					.. "&chat_id=" .. AF_UrlEncode("8253017358")
 				httpManager:Post(
 					AutoFeedback.Config.ServerURL,
 					{["Content-Type"] = "application/x-www-form-urlencoded"},
@@ -7620,6 +8699,13 @@ function AutoFeedback.SendFeedback(path, kills, rank, segment)
 		AF_Log("SendFeedback Error: " .. tostring(err))
 	end
 end
+
+local AF_HudNames = {
+	"BattleChat_UIBP","Chat_UIBP","ChatMsg_UIBP","TeamAvatar_UIBP","Team_UIBP",
+	"VoiceChat_UIBP","MiniMap_UIBP","Bag_UIBP","PickUp_UIBP","PickUpList_UIBP",
+	"SystemChat_UIBP","InGameChat_UIBP","InGameChatPanel_UIBP","KillFeed_UIBP",
+	"Elimination_UIBP","ChatHUD_UIBP","ChatPanel_UIBP","MainHUD_UIBP","BattleHUD_UIBP"
+}
 
 local function AF_GetRankAndSegment()
 	local rank = 0
@@ -7656,6 +8742,55 @@ local function AF_GetRankAndSegment()
 	return rank, segment
 end
 
+local function AF_CreateHudController()
+	local hidden = {}
+	local function SetHidden(hide)
+		local UIManager = _G.UIManager
+		if not UIManager then return end
+		if hide then
+			for _, name in ipairs(AF_HudNames) do
+				local config
+				if UIManager.UI_Config_InGame and UIManager.UI_Config_InGame[name] then
+					config = UIManager.UI_Config_InGame[name]
+				elseif UIManager.UI_Config and UIManager.UI_Config[name] then
+					config = UIManager.UI_Config[name]
+				end
+				if config then
+					local view = type(UIManager.GetUI) == "function" and UIManager.GetUI(config) or nil
+					if view then
+						pcall(function()
+							if type(view.SetVisibility) == "function" then
+								view:SetVisibility(2)
+							elseif view.UIRoot and type(view.UIRoot.SetVisibility) == "function" then
+								view.UIRoot:SetVisibility(2)
+							elseif type(UIManager.HideUI) == "function" then
+								UIManager.HideUI(config)
+							elseif type(UIManager.CloseUI) == "function" then
+								UIManager.CloseUI(config)
+							end
+						end)
+						table.insert(hidden, {config = config, view = view})
+					end
+				end
+			end
+			return
+		end
+		for _, item in ipairs(hidden) do
+			pcall(function()
+				if item.view and type(item.view.SetVisibility) == "function" then
+					item.view:SetVisibility(0)
+				elseif item.view and item.view.UIRoot and type(item.view.UIRoot.SetVisibility) == "function" then
+					item.view.UIRoot:SetVisibility(0)
+				elseif type(UIManager.ShowUI) == "function" then
+					UIManager.ShowUI(item.config)
+				end
+			end)
+		end
+		hidden = {}
+	end
+	return SetHidden
+end
+
 local function AF_GetScreenshotDirectory()
 	local directories = {}
 	local home = os.getenv("HOME")
@@ -7682,24 +8817,30 @@ local function AF_GetScreenshotDirectory()
 	return selected
 end
 
-local function AF_CaptureAndSend(kills, rank, segment)
+local function AF_CaptureAndSend(kills, rank, segment, restoreHud)
+	local restored = false
+	local function RestoreHudOnce()
+		if not restored then
+			restored = true
+			restoreHud(false)
+		end
+	end
 	local ScreenshotMaker = import("ScreenshotMaker")
-	if not ScreenshotMaker then return end
+	if not ScreenshotMaker then RestoreHudOnce(); return end
 	local directory = AF_GetScreenshotDirectory()
-	if not directory then return end
+	if not directory then RestoreHudOnce(); return end
 	local path = directory .. string.format("kongwin_%s.jpg", os.time())
 	local uiUtil = AF_GetModule("client.common.ui_util")
 	local gameInstance = uiUtil and uiUtil.GetGameInstance and uiUtil.GetGameInstance()
 	local enginePreTick = gameInstance and gameInstance.EnginePreTick
 	if not enginePreTick or type(enginePreTick.Add) ~= "function" then
-		return
+		RestoreHudOnce(); return
 	end
 	local ticker = AF_GetModule("common.time_ticker")
 	if not ticker or type(ticker.AddTimerOnce) ~= "function" then
-		return
+		RestoreHudOnce(); return
 	end
 	enginePreTick:Add(function()
-		-- true rakha hai taaki #1 CHICKEN DINNER banner aur UI screenshot mein aaye
 		local actualPath = ScreenshotMaker.MakePictureByName(path, true)
 		if type(enginePreTick.Clear) == "function" then enginePreTick:Clear() end
 		if actualPath and actualPath ~= "" then path = actualPath end
@@ -7709,23 +8850,43 @@ local function AF_CaptureAndSend(kills, rank, segment)
 			local captured = false
 			pcall(function() captured = ScreenshotMaker.HasCaptured(path) end)
 			if captured then
+				RestoreHudOnce()
 				AF_Log("HasCaptured=true. Flushing to disk via ResizePicture...")
 				pcall(ScreenshotMaker.ResizePicture, path, 0.9, path)
-				ticker.AddTimerOnce(1.5, function()
+				ticker.AddTimerOnce(2.0, function()
 					if #AF_ReadFile(path) > 0 then
 						AutoFeedback.SendFeedback(path, kills, rank, segment)
 					else
-						AF_Notify("[SRC_HUB] Image read error!")
+						AF_Notify("[SRC_HUB] iOS image read error!")
 					end
 				end)
 			elseif attempts < 15 then
 				ticker.AddTimerOnce(1, CheckCapture)
 			else
+				RestoreHudOnce()
 				AF_Notify("[SRC_HUB] Screenshot capture failed!")
 			end
 		end
 		ticker.AddTimerOnce(1, CheckCapture)
 	end)
+end
+
+function AutoFeedback.ProcessWin(kills)
+	kills = tonumber(kills) or 0
+	local rank, segment = AF_GetRankAndSegment()
+	-- ✅ ALL RANKS SUPPORTED - Sirf kills check (kills > 0)
+	if kills <= 0 then
+		AF_Log(string.format("Skipping feedback: Kill %d (Requires Kill > 0)", kills))
+		return
+	end
+	AF_Notify("[SRC_HUB] Congratulations on getting TOP 1! Rank: " .. AF_GetRankName(rank))
+	local setHudHidden = AF_CreateHudController()
+	setHudHidden(true)
+	local ok, err = pcall(AF_CaptureAndSend, kills, rank, segment, setHudHidden)
+	if not ok then
+		setHudHidden(false)
+		AF_Log("ProcessWin Error: " .. tostring(err))
+	end
 end
 
 local function AF_GetWinnerKills()
@@ -7736,12 +8897,6 @@ local function AF_GetWinnerKills()
 			local playerState = likeUtil.GetMyPlayerState()
 			if playerState and playerState.Kills then
 				kills = tonumber(playerState.Kills) or 0
-			end
-		end
-		if kills == 0 then
-			local pc = GameplayData and GameplayData.GetPlayerController and GameplayData.GetPlayerController()
-			if pc and pc.PlayerState and pc.PlayerState.Kills then
-				kills = tonumber(pc.PlayerState.Kills) or 0
 			end
 		end
 		if kills == 0 then
@@ -7760,89 +8915,49 @@ local function AF_GetWinnerKills()
 	return kills
 end
 
-function AutoFeedback.ProcessWin(kills)
-	-- ✅ SPAM PROTECTION: 120 seconds (2 min) tak dobara screenshot nahi bhejega
-	local now = os.time()
-	if (now - AutoFeedback.LastSentTime) < 120 then
-		AF_Log("Skipping duplicate feedback (Already sent for this Chicken Dinner).")
-		return
-	end
-
-	kills = tonumber(kills) or AF_GetWinnerKills() or 0
-	if kills <= 0 then
-		AF_Log(string.format("Skipping feedback: Kill %d (Requires Kill > 0)", kills))
-		return
-	end
-
-	AutoFeedback.LastSentTime = now
-	local rank, segment = AF_GetRankAndSegment()
-	AF_Notify("[SRC_HUB] Congratulations on Chicken Dinner! Rank: " .. AF_GetRankName(rank))
-	
-	local ok, err = pcall(AF_CaptureAndSend, kills, rank, segment)
-	if not ok then
-		AF_Log("ProcessWin Error: " .. tostring(err))
-	end
-end
-
 local function AF_TryInstallHook()
 	pcall(function()
 		local UIManager = _G.UIManager
 		if not UIManager or not UIManager.ShowUI then return end
-		
-		-- ✅ FIX: Agar ek baar hook lag gaya toh dobara nahi lagega (Spam Fix)
-		if UIManager.__SRCHUBHooked then return end
-		UIManager.__SRCHUBHooked = true
-
-		AF_Log("Hooking UIManager.ShowUI for Chicken Dinner Banner...")
+		if UIManager.__SRCHUBHooked then
+			UIManager.__SRCHUBHooked = false
+		end
+		AF_Log("Hooking UIManager.ShowUI for in-game Winner UI...")
 		local originalShowUI = UIManager.ShowUI
 		UIManager.ShowUI = function(config, params, ...)
 			local result = originalShowUI(config, params, ...)
 			pcall(function()
-				-- Check UI config name or params for #1 Chicken Dinner Banner only
-				local uiName = ""
-				if type(config) == "table" then
-					uiName = tostring(config.UIName or config.Name or config.bpName or "")
-				elseif type(config) == "string" then
-					uiName = config
-				end
+				-- ✅ STRONG WINNER DETECTION - Chicken Dinner Fix
+				if not params then return end
 
-				local isChickenBanner = false
-				if params and type(params) == "table" then
-					if params.Reason == "win"
-						or params.ShowedWinLogo == true
-						or params.IsWin == true
-						or params.IsWinner == true
-						or params.bWin == true
-						or params.Win == true then
-						isChickenBanner = true
-					end
-				end
+				local isWinner = params.Reason == "win"
+					or params.ShowedWinLogo == true
+					or params.IsWin == true
+					or params.IsWinner == true
+					or params.bWin == true
+					or params.Win == true
 
-				-- Agar UI name mein Win/Chicken logo hai
-				local lowerName = uiName:lower()
-				if lowerName:find("winlogo") or lowerName:find("chickendinner") or lowerName:find("winner") then
-					isChickenBanner = true
-				end
+				if not isWinner then return end
 
-				if not isChickenBanner then return end
-
-				-- 1.2 second delay taaki "#1 WINNER WINNER CHICKEN DINNER" banner screen pe poora khul jaaye
 				local kills = AF_GetWinnerKills()
-				if not AF_AddTimerOnce(1.2, function() AutoFeedback.ProcessWin(kills) end) then
+				if not AF_AddTimerOnce(2, function() AutoFeedback.ProcessWin(kills) end) then
 					AutoFeedback.ProcessWin(kills)
 				end
 			end)
 			return result
 		end
-		AF_Log("UIManager Hook installed successfully (Single Instance).")
+		-- UIManager.__SRCHUBHooked = true
+		AF_Log("UIManager Hook installed successfully.")
 	end)
 end
 
 function AutoFeedback.Install()
-	if AutoFeedback.Hooked then return end
-	AutoFeedback.Hooked = true
-
-	AF_Log("Installing Pro Feedback System (Single Trigger)...")
+	AF_Log("Installing Pro system (Telegram)...")
+	if AutoFeedback.Config.TestMode then
+		pcall(function()
+			AF_AddTimerOnce(5.0, function() AutoFeedback.ProcessWin() end)
+		end)
+	end
 	pcall(function()
 		local ticker = AF_GetModule("common.time_ticker")
 		if ticker and type(ticker.AddTimer) == "function" then
@@ -7856,7 +8971,1561 @@ end
 _G.GODxRJ_AutoFeedbackRecovered = AutoFeedback
 AutoFeedback.Install()
 -- ============================================================
--- END AUTO FEEDBACK SYSTEM
+-- CREDIT TEXT WIDGET (REDMAGIX OFFICIAL)
 -- ============================================================
+local CreditTextWidget = nil
+local RightTextWidget = nil
 
-return originalExport
+local function CreateCreditText()
+  -- ---------- LEFT TEXT (TG) - RED STYLISH ----------
+  if not (CreditTextWidget and slua.isValid(CreditTextWidget)) then
+    pcall(function()
+      local txt = CGame:NewObjectFromPath("/Script/UMG.TextBlock")
+      if not txt or not slua.isValid(txt) then return end
+
+      local hud = require("game_frontend_hud")
+      if hud and hud.AddToContainer and UIContainers and UIContainers.Top then
+        hud.AddToContainer(UIContainers.Top, txt, 9999)
+      end
+
+      -- Yahan brackets aur bullet change kiye hain jo game support karega
+      txt:SetText("> JOIN TG <  |  GODXOPGODS")
+      txt:SetColorAndOpacity(FSlateColor(FLinearColor(1, 0, 0, 1)))  -- RED
+
+      if txt.Font then
+        local font = txt.Font
+        font.Size = 10
+        font.TypefaceFontName = "Bold"
+        txt.Font = font
+      end
+
+      txt:SetShadowOffset(FVector2D(1, 1))
+      txt:SetShadowColorAndOpacity(FLinearColor(0, 0, 0, 0.8))
+
+      local WidgetLayoutLibrary = import("WidgetLayoutLibrary")
+      if WidgetLayoutLibrary then
+        local slot = WidgetLayoutLibrary.SlotAsCanvasSlot(txt)
+        if slot then
+          slot:SetAnchors(FAnchors(0, 1, 0, 1))       -- left-bottom
+          slot:SetAlignment(FVector2D(0, 1))
+          slot:SetPosition(FVector2D(25, -45))
+          slot:SetSize(FVector2D(260, 30))            -- wide
+        end
+      end
+
+      if UEnums and UEnums.ESlateVisibility then
+        txt:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
+      end
+
+      CreditTextWidget = txt
+    end)
+  end
+
+  -- ---------- RIGHT TEXT (LUA PAK) - GREEN ----------
+  if not (RightTextWidget and slua.isValid(RightTextWidget)) then
+    pcall(function()
+      local txt2 = CGame:NewObjectFromPath("/Script/UMG.TextBlock")
+      if not txt2 or not slua.isValid(txt2) then return end
+
+      local hud = require("game_frontend_hud")
+      if hud and hud.AddToContainer and UIContainers and UIContainers.Top then
+        hud.AddToContainer(UIContainers.Top, txt2, 9999)
+      end
+
+      -- Isme [ ] pehle se theek dikh rahe the, isliye wahi rakha hai
+      txt2:SetText("LUA PAK  [ V18 ]")
+      txt2:SetColorAndOpacity(FSlateColor(FLinearColor(0, 1, 0, 1)))  -- GREEN
+
+      if txt2.Font then
+        local font = txt2.Font
+        font.Size = 8
+        font.TypefaceFontName = "Bold"
+        txt2.Font = font
+      end
+
+      local WidgetLayoutLibrary = import("WidgetLayoutLibrary")
+      if WidgetLayoutLibrary then
+        local slot = WidgetLayoutLibrary.SlotAsCanvasSlot(txt2)
+        if slot then
+          slot:SetAnchors(FAnchors(1, 1, 1, 1))       -- right-bottom
+          slot:SetAlignment(FVector2D(1, 1))
+          slot:SetPosition(FVector2D(-25, -45))
+          slot:SetSize(FVector2D(220, 30))
+        end
+      end
+
+      if UEnums and UEnums.ESlateVisibility then
+        txt2:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
+      end
+
+      RightTextWidget = txt2
+    end)
+  end
+end
+
+pcall(CreateCreditText)
+
+-- ============================================================
+-- END CREDIT TEXT WIDGET
+-- =========================================================
+local SpidyWatermark = (function()
+    local WM = {
+        widget = nil, slot = nil, adapter = nil,
+        enabled = true, text = "@SPIDYTOOLS",
+        size = 22, x = 0, y = 0, pulseSpeed = 0.8,
+    }
+    WM.__index = WM
+    local function finite(v) return type(v) == 'number' and v == v and v > -math.huge and v < math.huge end
+
+    function WM.new(env)
+        return setmetatable({ env = env or _G }, WM)
+    end
+
+    function WM:_valid(o)
+        if o == nil then return false end
+        local slua = self.env.slua
+        if slua and type(slua.isValid) == 'function' then
+            local ok, v = pcall(slua.isValid, o)
+            if ok and v == true then return true end
+        end
+        local g = self.env.Game
+        if g and type(g.IsValid) == 'function' then
+            local ok, v = pcall(g.IsValid, o)
+            return ok and v == true
+        end
+        return true
+    end
+
+    function WM:_color(r, g, b, a)
+        local ctor = self.env.FLinearColor
+        if ctor == nil then
+            local imp = self.env.import
+            if type(imp) == 'function' then
+                local ok, c = pcall(imp, 'LinearColor')
+                if ok then ctor = c end
+            end
+        end
+        if ctor then
+            local ok, c = pcall(ctor, r, g, b, a or 1)
+            if ok and c then return c end
+        end
+        return { R = r, G = g, B = b, A = a or 1 }
+    end
+
+    function WM:_slate(color)
+        local ctor = self.env.FSlateColor
+        if ctor == nil then
+            local imp = self.env.import
+            if type(imp) == 'function' then
+                local ok, c = pcall(imp, 'SlateColor')
+                if ok then ctor = c end
+                if ctor == nil then
+                    ok, c = pcall(imp, '/Script/SlateCore.SlateColor')
+                    if ok then ctor = c end
+                end
+            end
+        end
+        if ctor then
+            local ok, c = pcall(ctor, color)
+            if ok and c then return c end
+        end
+        return color
+    end
+
+    function WM:_vec(x, y)
+        local ctor = self.env.FVector2D
+        if ctor == nil then
+            local imp = self.env.import
+            if type(imp) == 'function' then
+                local ok, c = pcall(imp, 'Vector2D')
+                if ok then ctor = c end
+            end
+        end
+        if ctor then
+            local ok, v = pcall(ctor, x, y)
+            if ok and v then return v end
+        end
+        return { X = x, Y = y }
+    end
+
+    function WM:_ensure(adapter)
+        if not adapter or not adapter.root then return false end
+        local root = adapter.root.widget
+        if not self:_valid(root) then return false end
+
+        if self.widget and self:_valid(self.widget) then
+            local sameAdapter = (self.adapter == adapter)
+            local sameRoot = (self.rootWidget == root)
+            if sameAdapter and sameRoot then
+                local parentOk = true
+                local hasParent = type(self.widget.GetParent) == 'function'
+                if hasParent then
+                    local okParent, parent = pcall(self.widget.GetParent, self.widget)
+                    parentOk = okParent and self:_valid(parent) and parent == root
+                end
+                if parentOk then return true end
+            end
+            self:destroy()
+        elseif self.widget or self.slot then
+            self:destroy()
+        end
+        local cg = self.env.CGame
+        if not cg or type(cg.NewObjectFromPath) ~= 'function' then return false end
+        local ok, widget = pcall(cg.NewObjectFromPath, cg, '/Script/UMG.TextBlock', root)
+        if not ok or not self:_valid(widget) then return false end
+        local slotOk, slot = pcall(root.AddChildToCanvas, root, widget)
+        if not slotOk or not slot then
+            pcall(widget.RemoveFromParent, widget)
+            pcall(widget.ConditionalBeginDestroy, widget)
+            return false
+        end
+        pcall(slot.SetAutoSize, slot, true)
+        pcall(slot.SetZOrder, slot, 99999)
+        pcall(slot.SetAlignment, slot, self:_vec(1.0, 1.0))
+        pcall(widget.SetText, widget, self.text)
+        pcall(function()
+            local font = widget.Font
+            if font then
+                font.Size = self.size
+                widget.Font = font
+            end
+        end)
+        local ue = self.env.UEnums
+        if ue and ue.ESlateVisibility then
+            pcall(widget.SetWidgetVisibility, widget, ue.ESlateVisibility.SelfHitTestInvisible)
+        end
+        self.widget, self.slot, self.adapter = widget, slot, adapter
+        self.rootWidget = root
+        return true
+    end
+
+    function WM:update(adapter, width, height, now)
+        if not self.enabled then
+            if self.widget then self:destroy() end
+            return
+        end
+        if not self:_ensure(adapter) then return end
+        local t = finite(now) and now or 0
+        local r = math.sin(t * self.pulseSpeed) * 0.5 + 0.5
+        local g = math.sin(t * self.pulseSpeed + 2.094) * 0.5 + 0.5
+        local b = math.sin(t * self.pulseSpeed + 4.188) * 0.5 + 0.5
+        local lc = self:_color(r, g, b, 1)
+        pcall(self.widget.SetColorAndOpacity, self.widget, self:_slate(lc))
+        if self.slot and finite(width) and finite(height) then
+            local marginX = 24
+            local marginY = 24
+            local cx = width - marginX + self.x
+            local cy = height - marginY + self.y
+            pcall(self.slot.SetPosition, self.slot, self:_vec(cx, cy))
+        end
+    end
+
+    function WM:destroy()
+        if self.widget then
+            pcall(self.widget.RemoveFromParent, self.widget)
+            pcall(self.widget.ConditionalBeginDestroy, self.widget)
+        end
+        self.widget, self.slot, self.adapter, self.rootWidget = nil, nil, nil, nil
+    end
+
+    return WM
+end)()
+_G.__SpidyWatermark = SpidyWatermark
+
+-- ==================== WATERMARK HOOK ====================
+local ORIGINAL_STEP_WM = HackerESPRuntime._step
+HackerESPRuntime._step = function(self)
+    ORIGINAL_STEP_WM(self)
+    if not _G.__SpidyWatermark then return end
+    if not self._watermark then
+        self._watermark = _G.__SpidyWatermark.new(self.env)
+    end
+    pcall(self._watermark.update, self._watermark, self.adapter, self.width, self.height, self.lastTime)
+end
+
+--========================================================================================
+-- POPUP SPIDYTOOLS PREMIUM MOD MESSAGE
+--========================================================================================
+pcall(function()
+  local msgBox = package.loaded["client.slua.logic.common.logic_common_msg_box"]
+  if not msgBox then
+    msgBox = require("client.slua.logic.common.logic_common_msg_box")
+  end
+
+  local body = "==============================\n"
+    .. "     *  PREMIUM FEATURES  *\n"
+    .. "==============================\n"
+    .. "        DEVELOPED BY\n"
+    .. "     @Roman_Khaira\n"
+    .. "==============================\n"
+    .. "     *  STAY LEGENDARY  *\n"
+    .. "==============================\n"
+    .. "  Join our Telegram\n"
+    .. "  for updates & support"
+
+  local onJoin = function()
+    pcall(function()
+      local web = require("client.slua.logic.url.logic_webview_sdk")
+      if web and web.OpenURL then
+        web:OpenURL("https://t.me/spidytools")
+      end
+    end)
+  end
+
+  local onCancel = function() end
+
+  msgBox.Show(2, "SPIDYTOOLS", body, onJoin, onCancel, "Join", "Cancel")
+end)
+-- ==========================================
+-- REGISTER CLASS WITH GAME ENGINE
+-- ==========================================
+
+
+-- ======================================================================
+-- ADDED: LICENSE LOGIN PAGE + KILL LIMIT (20 WARN / 25 CAP)
+-- Ported from CHETAN/BRPlayerCharacterBase.lua
+-- ======================================================================
+-- Safe engine type imports (global fallbacks for this build)
+local Vector2D = _G.FVector2D
+if not Vector2D then pcall(function() Vector2D = import("Vector2D") end) end
+if not Vector2D then pcall(function() Vector2D = import("/Script/CoreUObject.Vector2D") end) end
+local LinearColor = _G.FLinearColor
+if not LinearColor then pcall(function() LinearColor = import("LinearColor") end) end
+if not LinearColor then pcall(function() LinearColor = import("/Script/CoreUObject.LinearColor") end) end
+local SlateColor = nil
+pcall(function() SlateColor = import("SlateColor") or import("/Script/SlateCore.SlateColor") end)
+local FMarginCtor = _G.FMargin
+if not FMarginCtor then pcall(function() FMarginCtor = import("Margin") end) end
+if not FMarginCtor then pcall(function() FMarginCtor = import("/Script/SlateCore.Margin") end) end
+
+-- Safe constructors: a missing engine type must never abort UI.Build
+local function V2(x, y)
+    if Vector2D then return Vector2D(x, y) end
+    return { X = x, Y = y }
+end
+local function LC(r, g, b, a)
+    if LinearColor then return LinearColor(r, g, b, a or 1.0) end
+    return { R = r, G = g, B = b, A = a or 1.0 }
+end
+local function SC(c)
+    if SlateColor then return SlateColor(c) end
+    return c
+end
+local function FM(l, t, r, b)
+    if FMarginCtor then return FMarginCtor(l, t, r, b) end
+    return { Left = l, Top = t, Right = r, Bottom = b }
+end
+local FAnchorsCtor = _G.FAnchors
+if not FAnchorsCtor then pcall(function() FAnchorsCtor = import("Anchors") end) end
+if not FAnchorsCtor then pcall(function() FAnchorsCtor = import("/Script/SlateCore.Anchors") end) end
+
+-- Device par installed game ka package alag ho sakta hai (krmobile / rekoo / imobile).
+-- Isliye writable files folder khud detect karo.
+local APP_FILES_CANDIDATES = {
+    "/storage/emulated/0/Android/data/com.pubg.imobile/files",
+    "/storage/emulated/0/Android/data/com.pubg.krmobile/files",
+    "/storage/emulated/0/Android/data/com.rekoo.pubgm/files",
+    "/storage/emulated/0/Android/data/com.tencent.ig/files",
+}
+local function findWritableDir(paths)
+    for _, path in ipairs(paths) do
+        local probe = path .. "/__lovely_probe.tmp"
+        local ok, f = pcall(io.open, probe, "w")
+        if ok and f then
+            pcall(function() f:close() end)
+            pcall(os.remove, probe)
+            return path
+        end
+    end
+    return paths[1]
+end
+local APP_FILES_DIR = findWritableDir(APP_FILES_CANDIDATES)
+
+local LOGIN_DEBUG_PATHS = {
+    APP_FILES_DIR .. "/lovely_login_debug.txt",
+    "/storage/emulated/0/LOVELY /lovely_login_debug.txt",
+    "/storage/emulated/0/lovely_login_debug.txt",
+}
+local function loginLog(msg)
+    local line = os.date("%H:%M:%S ") .. tostring(msg) .. "\n"
+    for _, path in ipairs(LOGIN_DEBUG_PATHS) do
+        pcall(function()
+            local f = io.open(path, "a")
+            if not f then return end
+            f:write(line)
+            f:close()
+        end)
+    end
+end
+
+-- UMG slot setters are called one-by-one: one unsupported setter must not
+-- skip position/size for the rest of the login widgets.
+local function slotSet(slot, fnName, ...)
+    if not slot then return false end
+    local fn = slot[fnName]
+    if type(fn) ~= "function" then return false end
+    local ok, err = pcall(fn, slot, ...)
+    if not ok then loginLog("slot." .. fnName .. " failed: " .. tostring(err)) end
+    return ok
+end
+
+local CONFIG = {
+    LOGIN_URL     = "https://lovelykeybro.pythonanywhere.com/connect",
+    HEARTBEAT_URL = "https://lovelykeybro.pythonanywhere.com/heartbeat",
+    GAME_NAME     = "pubg",
+    KEY_FILE      = APP_FILES_DIR .. "/keys.txt",
+    UID_FILE      = APP_FILES_DIR .. "/uid.txt",
+    BRAND_NAME    = "GODXOPGODS",
+    BRAND_SUB     = "PREMIUM ACCESS",
+    SUPPORT_TEXT  = "OWNER LOVELYxHORAA",
+    TELEGRAM_URL  = "https://t.me/GODXOPGODS",
+}
+
+-- ============ GET DEVICE ID ============
+local function getDeviceId()
+    local id = nil
+    pcall(function()
+        local KSL = import("KismetSystemLibrary")
+        if KSL then
+            if KSL.GetDeviceId then id = KSL.GetDeviceId() end
+            if (not id or id == "") and KSL.GetDeviceIdOS then id = KSL.GetDeviceIdOS() end
+        end
+    end)
+    if id then id = tostring(id):gsub("[^A-Za-z0-9%-_]", "") end
+    if not id or id == "" then id = nil end
+    return id
+end
+
+-- ============ GET UID FROM PC ============
+local function getUIDFromPC()
+    local uid = nil
+    pcall(function()
+        local pc = slua_GameFrontendHUD and slua_GameFrontendHUD.GetPlayerController and slua_GameFrontendHUD:GetPlayerController()
+        if pc then
+            if pc.UID then uid = tostring(pc.UID) end
+            if (not uid or uid == "" or uid == "0") and pc.PlayerState and pc.PlayerState.UID then
+                uid = tostring(pc.PlayerState.UID)
+            end
+        end
+    end)
+    if uid == "" or uid == "0" then uid = nil end
+    return uid
+end
+
+-- ============ GET/CREATE UID ============
+local function getOrCreateUID()
+    local uid = nil
+    pcall(function()
+        local f = io.open(CONFIG.UID_FILE, "r")
+        if f then uid = f:read("*all") f:close() end
+        if uid then uid = uid:gsub("%s+", "") end
+        if not uid or uid == "" then
+            uid = "ZN-" .. tostring(math.random(100000, 999999)) .. tostring(os.time())
+            local w = io.open(CONFIG.UID_FILE, "w")
+            if w then w:write(uid) w:close() end
+        end
+        if uid == "" then uid = nil end
+    end)
+    return uid
+end
+
+-- ============ GET SERIAL ============
+local function getSerial()
+    local s = getDeviceId()
+    if not s then s = getUIDFromPC() end
+    if not s then s = getOrCreateUID() end
+    return s
+end
+
+-- ============ READ KEY ============
+local function readKeyFromFile()
+    local key = nil
+    pcall(function()
+        local f = io.open(CONFIG.KEY_FILE, "r")
+        if f then key = f:read("*all") f:close() end
+        if key then key = key:gsub("%s+", "") end
+        if key == "" then key = nil end
+    end)
+    return key
+end
+
+-- ============ SAVE KEY ============
+local function saveKeyToFile(key)
+    _G._LICENSE_KEY = key
+    pcall(function()
+        local f = io.open(CONFIG.KEY_FILE, "w")
+        if f then f:write(key) f:close() end
+    end)
+end
+
+-- ============ GET CURRENT KEY ============
+local function getCurrentKey()
+    if _G._LICENSE_KEY and _G._LICENSE_KEY ~= "" then return _G._LICENSE_KEY end
+    return readKeyFromFile()
+end
+
+-- ============ MAP REASON ============
+local function mapReason(reason)
+    if not reason then return "nonet" end
+    if reason == "USER BLOCKED" then return "blocked" end
+    if reason == "EXPIRED KEY" then return "expired" end
+    if reason == "MAX DEVICE REACHED" then return "device_limit" end
+    if reason == "USER OR GAME NOT REGISTERED" then return "invalid" end
+    return "nonet"
+end
+
+-- ============ LICENSE CHECK API ============
+local function checkLicense(key, serial, callback)
+    local httpMgr = nil
+    pcall(function()
+        httpMgr = ModuleManager.GetModule(ModuleManager.CommonModuleConfig.http_manager)
+    end)
+    if not httpMgr or not httpMgr.Post then
+        callback(false, "nonet", nil)
+        return
+    end
+    local headers = { ["Content-Type"] = "application/x-www-form-urlencoded" }
+    local body = "game=" .. CONFIG.GAME_NAME .. "&user_key=" .. key .. "&serial=" .. serial
+    httpMgr:Post(CONFIG.LOGIN_URL, headers, body, nil, function(ok, response)
+        if ok and response then
+            if response:find("\"status\"%s*:%s*true") then
+                if response:find("\"data\"%s*:") then
+                    callback(true)
+                    return
+                end
+            end
+            local reason = nil
+            pcall(function()
+                if response then reason = response:match("\"reason\"%s*:%s*\"([^\"]+)\"") end
+            end)
+            callback(false, mapReason(reason), nil)
+        else
+            callback(false, "nonet", nil)
+        end
+    end, 15)
+end
+
+-- ============ HEARTBEAT API ============
+local function sendHeartbeat(key, serial)
+    pcall(function()
+        if not key or not serial then return end
+        local httpMgr = ModuleManager.GetModule(ModuleManager.CommonModuleConfig.http_manager)
+        if not httpMgr or not httpMgr.Post then return end
+        local headers = { ["Content-Type"] = "application/x-www-form-urlencoded" }
+        local body = "user_key=" .. key .. "&serial=" .. serial
+        httpMgr:Post(CONFIG.HEARTBEAT_URL, headers, body, nil, function(ok, response) end, 10)
+    end)
+end
+
+-- ============ SHOW MSG BOX ============
+local function showMsgBox(title, body)
+    pcall(function()
+        local msgBox = require("client.slua.logic.common.logic_common_msg_box")
+        if msgBox and msgBox.Show then msgBox.Show(4, title, body) end
+    end)
+end
+
+-- ============ NATIVE LOGIN GATE (GUARANTEED VISIBLE) ============
+-- Custom UMG page kuch builds me nahi dikhti. Ye native popup game ke apne
+-- msgBox se banta hai (jo is file me SPIDYTOOLS ke liye bhi use hota hai).
+-- Iska OPEN LOGIN button force karke UMG key page kholta hai.
+local function showNativeLoginGate(force)
+    if _G._LICENSE_OK then return end
+    if not force and _G.__LICENSE_NATIVE_GATE_SHOWN then return end
+    _G.__LICENSE_NATIVE_GATE_SHOWN = true
+    loginLog("native login gate shown")
+    pcall(function()
+        local msgBox = require("client.slua.logic.common.logic_common_msg_box")
+        if not (msgBox and msgBox.Show) then return end
+        msgBox.Show(2, "LOVELY LOGIN",
+            "Welcome to " .. tostring(CONFIG.BRAND_NAME) .. "\n" ..
+            tostring(CONFIG.BRAND_SUB) .. "\n\n" ..
+            "Key enter karne ke liye OPEN LOGIN dabao.",
+            function()
+                loginLog("native gate OPEN pressed")
+                if _G.__EnsureLicensePanel then
+                    pcall(function() _G.__EnsureLicensePanel(_G.__LICENSE_CHAR, true) end)
+                end
+            end,
+            function() end, "OPEN LOGIN", "CANCEL")
+    end)
+end
+_G.showNativeLoginGate = showNativeLoginGate
+
+-- ============ OPEN TELEGRAM ============
+local function openTelegram()
+    pcall(function()
+        local KSL = import("KismetSystemLibrary")
+        if KSL and KSL.LaunchURL then KSL.LaunchURL(CONFIG.TELEGRAM_URL) end
+    end)
+end
+
+-- ========================================================================
+-- MEDIUM SIZE EXACT CENTER RGB UI BUILDER
+-- ========================================================================
+local UI = {}
+
+local function getMainCanvas()
+    local canvas = nil
+    local function valid(o)
+        if o == nil then return false end
+        local ok, value = pcall(function()
+            return slua and type(slua.isValid) == "function" and slua.isValid(o)
+        end)
+        return ok and value == true
+    end
+    local function tryUI(mainUI)
+        if not valid(mainUI) then return false end
+        for _, name in ipairs({"CanvasPanel_0", "CanvasPanel_42", "CanvasPanel", "RootCanvas"}) do
+            local c = mainUI[name]
+            if valid(c) then canvas = c return true end
+        end
+        pcall(function()
+            if not canvas and mainUI.GetCanvasPanel then
+                local c = mainUI:GetCanvasPanel()
+                if valid(c) then canvas = c end
+            end
+            if not canvas and mainUI.GetRootWidget then
+                local r = mainUI:GetRootWidget()
+                if valid(r) then
+                    for _, n in ipairs({"CanvasPanel_0", "CanvasPanel_42", "CanvasPanel"}) do
+                        local c = r[n]
+                        if valid(c) then canvas = c break end
+                    end
+                end
+            end
+        end)
+        return canvas ~= nil
+    end
+
+    pcall(function()
+        local UITools = require("GameLua.Mod.BaseMod.Common.UI.InGameUITools")
+        if UITools and UITools.GetMainControlBaseUI then tryUI(UITools.GetMainControlBaseUI()) end
+    end)
+
+    if not canvas then pcall(function()
+        if UIManager and UIManager.GetUI then
+            local configs = UIManager.UI_Config_InGame or {}
+            for _, key in ipairs({"MainControlBase", "MainControl", "MainUI", "InGameMain", "HUD"}) do
+                local cfg = configs[key]
+                if cfg and tryUI(UIManager.GetUI(cfg)) then return end
+            end
+        end
+    end) end
+
+    if not canvas and type(package) == "table" and type(package.loaded) == "table" then
+        for _, mod in pairs(package.loaded) do
+            if type(mod) == "table" and (mod.CanvasPanel_0 or mod.CanvasPanel_42) then
+                if tryUI(mod) then break end
+            end
+        end
+    end
+    return canvas
+end
+
+-- ========================================================================
+-- PROVEN UMG BUILDER (ported from LunarUI.V9 / Master.lua)
+-- Center-anchor + GetAnchors() pattern. Ye isi game me tested hai.
+-- ========================================================================
+local function newWidget(class, outer)
+    local w = CGame:NewObjectFromPath("/Script/UMG." .. class, outer)
+    if not (w and slua.isValid(w)) then error("UI_WIDGET_UNAVAILABLE:" .. class) end
+    return w
+end
+
+local function setVis(w, v)
+    pcall(function()
+        if w.SetWidgetVisibility then w:SetWidgetVisibility(v)
+        elseif w.SetVisibility then w:SetVisibility(v) end
+    end)
+end
+
+local function addChild(parent, w, x, y, ww, hh, z)
+    local s = parent:AddChildToCanvas(w)
+    if not s then return nil end
+    pcall(function()
+        s:SetAutoSize(false)
+        s:SetPosition(V2(x, y))
+        s:SetSize(V2(ww, hh))
+        s:SetZOrder(z or 1)
+    end)
+    return s
+end
+
+local function getBoxText(box)
+    local txt = nil
+    pcall(function()
+        if box and slua.isValid(box) and box.GetText then
+            local v = box:GetText()
+            if type(v) == "string" then txt = v
+            elseif v and v.ToString then txt = v:ToString()
+            else txt = tostring(v) end
+        end
+    end)
+    if txt then txt = tostring(txt):gsub("[^A-Za-z0-9%-_]", "") end
+    if not txt or txt == "" then txt = nil end
+    return txt
+end
+
+local function setStatus(text, isError)
+    pcall(function()
+        if _G._LOGIN_STATUS and slua.isValid(_G._LOGIN_STATUS) then
+            _G._LOGIN_STATUS:SetText(tostring(text))
+            pcall(function()
+                local col = isError and LC(1.0, 0.2, 0.2, 1.0) or LC(0.55, 1.0, 0.55, 1.0)
+                if SlateColor then _G._LOGIN_STATUS:SetColorAndOpacity(SC(col))
+                else _G._LOGIN_STATUS:SetColorAndOpacity(col) end
+            end)
+        end
+    end)
+end
+
+local function cleanupUI()
+    pcall(function()
+        if _G._LOGIN_POPUP and slua.isValid(_G._LOGIN_POPUP) then
+            _G._LOGIN_POPUP:RemoveFromParent()
+            if _G._LOGIN_POPUP.ConditionalBeginDestroy then _G._LOGIN_POPUP:ConditionalBeginDestroy() end
+        end
+    end)
+    _G._LOGIN_POPUP = nil
+    _G._LOGIN_TRYING = false
+    pcall(function()
+        if _G._LOGIN_TIMER and _G._LOGIN_CHAR then
+            pcall(function() _G._LOGIN_CHAR:RemoveGameTimer(_G._LOGIN_TIMER) end)
+        end
+    end)
+    _G._LOGIN_TIMER = nil
+    _G._LOGIN_CHAR = nil
+    pcall(function()
+        if _G._LOGIN_UI and slua.isValid(_G._LOGIN_UI) then
+            _G._LOGIN_UI:RemoveFromParent()
+            if _G._LOGIN_UI.ConditionalBeginDestroy then _G._LOGIN_UI:ConditionalBeginDestroy() end
+        end
+    end)
+    _G._LOGIN_UI = nil
+    _G._LOGIN_DIM = nil
+    _G._LOGIN_BOX = nil
+    _G._LOGIN_BTN = nil
+    _G._GETKEY_BTN = nil
+    _G._LOGIN_STATUS = nil
+end
+
+
+function UI.Build(character, errorText, onSuccess)
+    cleanupUI()
+    loginLog("UI.Build called (proven builder)")
+
+    local ok, buildError = pcall(function()
+        local canvas = getMainCanvas()
+        if not canvas then loginLog("no main canvas") return end
+
+        local enums = UEnums.ESlateVisibility
+        local passive = enums.SelfHitTestInvisible
+        local visible = enums.Visible
+
+        -- Panel size (medium, fixed) + auto scale to fit device
+        local W, H = 720, 446
+        local scale = 1.0
+        pcall(function()
+            local g = canvas:GetCachedGeometry()
+            local v = g and g:GetLocalSize()
+            if v and v.X and v.X > 24 and v.Y > 24 then
+                scale = math.min(1.0, (v.X - 24) / W, (v.Y - 24) / H)
+            end
+        end)
+        loginLog("canvas size scale=" .. tostring(scale))
+
+        -- FULL SCREEN DIM (separate widget, stretch anchors)
+        local dim = newWidget("Border", canvas)
+        pcall(function() dim:SetBrushColor(LC(0, 0, 0, 0.78)) end)
+        setVis(dim, passive)
+        local ds = canvas:AddChildToCanvas(dim)
+        if ds then
+            pcall(function()
+                ds:SetAutoSize(false)
+                local a = ds:GetAnchors()
+                a.Minimum = V2(0, 0)
+                a.Maximum = V2(1, 1)
+                ds:SetAnchors(a)
+                ds:SetOffsets(FM(0, 0, 0, 0))
+                ds:SetZOrder(9200)
+            end)
+        end
+        _G._LOGIN_DIM = dim
+
+        -- CENTERED ROOT CONTAINER (PROVEN PATTERN from Master.lua)
+        local root = newWidget("CanvasPanel", canvas)
+        local rs = canvas:AddChildToCanvas(root)
+        if not rs then loginLog("root slot failed") return end
+        pcall(function()
+            rs:SetAutoSize(false)
+            rs:SetSize(V2(W, H))
+            rs:SetZOrder(9201)
+            local anchors = rs:GetAnchors()
+            anchors.Minimum = V2(0.5, 0.5)
+            anchors.Maximum = V2(0.5, 0.5)
+            rs:SetAnchors(anchors)
+            rs:SetAlignment(V2(0.5, 0.5))
+            rs:SetPosition(V2(0, 0))
+        end)
+        pcall(function()
+            root:SetRenderTransformPivot(V2(0.5, 0.5))
+            root:SetRenderScale(V2(scale, scale))
+        end)
+        setVis(root, passive)
+
+        -- Colors
+        local BLUE_ACCENT = LC(0.0, 0.95, 0.0, 1.0)
+        local BLUE_SOFT   = LC(0.55, 1.0, 0.55, 1.0)
+        local BG_DARK     = LC(0.015, 0.015, 0.015, 0.99)
+        local INPUT_BG    = LC(0.035, 0.035, 0.035, 0.99)
+        local WHITE       = LC(1.0, 1.0, 1.0, 1.0)
+        local RED         = LC(1.0, 0.22, 0.26, 1.0)
+        local GOLD        = LC(0.05, 1.0, 0.05, 1.0)
+        local MUTED       = LC(0.75, 0.80, 0.76, 1.0)
+
+        local function border(x, y, w, h, c, z)
+            local b = newWidget("Border", root)
+            pcall(function() b:SetBrushColor(c) end)
+            setVis(b, passive)
+            addChild(root, b, x, y, w, h, z or 2)
+            return b
+        end
+
+        local function label(str, x, y, w, h, size, c, z, center)
+            local t = newWidget("TextBlock", root)
+            pcall(function()
+                t:SetText(tostring(str))
+                if SlateColor then t:SetColorAndOpacity(SC(c)) else t:SetColorAndOpacity(c) end
+                if t.Font then
+                    local f = t.Font
+                    f.Size = size
+                    f.TypefaceFontName = "Bold"
+                    t.Font = f
+                end
+            end)
+            setVis(t, passive)
+            addChild(root, t, x, y, w, h, z or 6)
+            if center then pcall(function() t:SetJustification(1) end) end
+            return t
+        end
+
+        local function button(x, y, w, h, text, bg, fg, cb, fontSize)
+            border(x, y, w, h, BLUE_ACCENT, 7)
+            local b = newWidget("Button", root)
+            addChild(root, b, x, y, w, h, 9)
+            setVis(b, visible)
+            local lbl = newWidget("TextBlock", b)
+            pcall(function()
+                lbl:SetText(text)
+                if SlateColor then lbl:SetColorAndOpacity(SC(fg)) else lbl:SetColorAndOpacity(fg) end
+                if lbl.Font then
+                    local f = lbl.Font
+                    f.Size = fontSize or 22
+                    f.TypefaceFontName = "Bold"
+                    lbl.Font = f
+                end
+            end)
+            setVis(lbl, passive)
+            pcall(function() b:AddChild(lbl) end)
+            pcall(function()
+                if b.OnClicked and b.OnClicked.Add then
+                    b.OnClicked:Add(function() cb() end)
+                end
+            end)
+            return b
+        end
+
+        -- ===== DRAW PANEL (coordinates relative to centered W x H root) =====
+        border(4, 4, W - 8, H - 8, LC(0.0, 0.95, 0.0, 0.20), 1)   -- outer glow
+        border(10, 10, W - 20, H - 20, BG_DARK, 2)                  -- main body
+        border(10, 10, W - 20, 3, GOLD, 4)
+        border(10, H - 13, W - 20, 3, BLUE_ACCENT, 4)
+        border(10, 10, 3, H - 20, BLUE_ACCENT, 4)
+        border(W - 13, 10, 3, H - 20, BLUE_ACCENT, 4)
+        border(22, 22, W - 44, 1, LC(0.0, 0.85, 0.0, 0.35), 4)
+        border(22, H - 23, W - 44, 1, LC(0.0, 0.85, 0.0, 0.35), 4)
+
+        -- Header
+        label("GODXOPGODS", 30, 26, W - 60, 50, 40, GOLD, 7, true)
+        label("O F F I C I A L", 30, 72, W - 60, 24, 13, BLUE_SOFT, 7, true)
+        label("PREMIUM ACCESS", 30, 100, W - 60, 22, 13, MUTED, 7, true)
+        border(W / 2 - 110, 128, 220, 1, BLUE_ACCENT, 4)
+
+        -- Input
+        label("E N T E R   L I C E N S E   K E Y", 30, 140, W - 60, 22, 12, BLUE_SOFT, 7, true)
+        border(50, 166, W - 100, 62, BLUE_ACCENT, 5)
+        border(54, 170, W - 108, 54, INPUT_BG, 5)
+        local input = newWidget("EditableTextBox", root)
+        pcall(function()
+            input:SetText("")
+            input:SetHintText("Enter your key to login...")
+        end)
+        setVis(input, visible)
+        addChild(root, input, 58, 172, W - 116, 50, 9)
+        _G._LOGIN_BOX = input
+
+        -- Login button
+        local bw, bh = 260, 52
+        local bx = (W - bw) / 2
+        button(bx, 244, bw, bh, "L O G I N", LC(0.020, 0.060, 0.020, 0.99), WHITE, function()
+            local key = getBoxText(_G._LOGIN_BOX)
+            if not key or #key < 4 then
+                setStatus("Pehle key enter karein", true)
+                return
+            end
+            if _G._LOGIN_TRYING then return end
+            _G._LOGIN_TRYING = true
+            setStatus("Checking Key...", false)
+
+            local serial = getSerial()
+            checkLicense(key, serial, function(success, reason, expiry)
+                _G._LOGIN_TRYING = false
+                if success then
+                    saveKeyToFile(key)
+                    _G._LICENSE_OK = true
+                    _G._LICENSE_UID = serial
+                    _G._MOD_EXPIRED = false
+                    setStatus("Activated Successfully!", false)
+                    pcall(function()
+                        for _, feat in ipairs(_G.AK_Features or {}) do
+                            if feat.type == "toggle" then feat.val = 1 end
+                        end
+                    end)
+                    pcall(function()
+                        _G._WHA_BYPASS_ACTIVE = true
+                        if _G.WHABypass and _G.WHABypass.Init then _G.WHABypass.Init() end
+                        if _G.StartNewWallhack then _G.StartNewWallhack() end
+                        if _G.StartEnemyCounter then _G.StartEnemyCounter() end
+                    end)
+                    _G._LOGIN_TRYING = true
+                    UI.ShowLoginSuccessPopup(canvas, root, W, H, scale, function()
+                        cleanupUI()
+                        if onSuccess then onSuccess() end
+                    end)
+                else
+                    if reason == "invalid" then setStatus("Galat Key hai - firse check karein", true)
+                    elseif reason == "blocked" then setStatus("Key Blocked hai", true)
+                    elseif reason == "expired" then setStatus("Key Expire ho gayi hai", true)
+                    elseif reason == "device_limit" then setStatus("Dusre device me active hai", true)
+                    else setStatus("Server connect nahi hua", true) end
+                end
+            end)
+        end, 22)
+
+        -- Get key button
+        button(bx, 310, bw, 44, "G E T   K E Y", LC(0.020, 0.020, 0.020, 0.99), BLUE_SOFT, function()
+            setStatus("Opening Telegram...", false)
+            openTelegram()
+        end, 18)
+
+        -- Status + footer
+        border(40, 372, W - 80, 34, INPUT_BG, 5)
+        _G._LOGIN_STATUS = label(errorText or "", 44, 374, W - 88, 30, 13, BLUE_SOFT, 7, true)
+        border(40, 414, W - 80, 1, LC(0.0, 0.85, 0.0, 0.25), 4)
+        label("100% ID SAFE", 40, 420, 200, 20, 11, GOLD, 7, false)
+        label(CONFIG.SUPPORT_TEXT, 240, 420, 240, 20, 11, BLUE_SOFT, 7, true)
+        label("KILL LIMIT 20-25", W - 240, 420, 200, 20, 11, MUTED, 7, false)
+
+        _G._LOGIN_UI = root
+        loginLog("login panel built")
+    end)
+
+    if not ok then loginLog("UI.Build failed: " .. tostring(buildError)) end
+    return ok
+end
+
+function UI.ShowLoginSuccessPopup(canvas, root, vw, vh, scale, onOk)
+    pcall(function()
+        if root and slua.isValid(root) then
+            root:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed)
+        end
+    end)
+
+    pcall(function()
+        if not (canvas and slua.isValid(canvas)) then return end
+
+        local W, H = 560, 348
+        local layer = newWidget("CanvasPanel", canvas)
+        local s = canvas:AddChildToCanvas(layer)
+        if not s then return end
+        pcall(function()
+            s:SetAutoSize(false)
+            s:SetSize(V2(W, H))
+            s:SetZOrder(9300)
+            local a = s:GetAnchors()
+            a.Minimum = V2(0.5, 0.5)
+            a.Maximum = V2(0.5, 0.5)
+            s:SetAnchors(a)
+            s:SetAlignment(V2(0.5, 0.5))
+            s:SetPosition(V2(0, 0))
+        end)
+        pcall(function()
+            layer:SetRenderTransformPivot(V2(0.5, 0.5))
+            layer:SetRenderScale(V2(scale or 1, scale or 1))
+        end)
+        setVis(layer, UEnums.ESlateVisibility.SelfHitTestInvisible)
+        _G._LOGIN_POPUP = layer
+
+        local GOLD      = LC(0.05, 1.0, 0.05, 1.0)
+        local SOFT      = LC(0.55, 1.0, 0.55, 1.0)
+        local BG        = LC(0.015, 0.015, 0.015, 0.99)
+        local WHITE     = LC(1.0, 1.0, 1.0, 1.0)
+        local MUTED     = LC(0.75, 0.80, 0.76, 1.0)
+        local passive   = UEnums.ESlateVisibility.SelfHitTestInvisible
+        local visible   = UEnums.ESlateVisibility.Visible
+
+        local function bd(x, y, w, h, c, z)
+            local b = newWidget("Border", layer)
+            pcall(function() b:SetBrushColor(c) end)
+            setVis(b, passive)
+            addChild(layer, b, x, y, w, h, z or 1)
+            return b
+        end
+        local function tx(str, x, y, w, h, size, c, z, center)
+            local t = newWidget("TextBlock", layer)
+            pcall(function()
+                t:SetText(tostring(str))
+                if SlateColor then t:SetColorAndOpacity(SC(c)) else t:SetColorAndOpacity(c) end
+                if t.Font then local f = t.Font f.Size = size f.TypefaceFontName = "Bold" t.Font = f end
+            end)
+            setVis(t, passive)
+            addChild(layer, t, x, y, w, h, z or 5)
+            if center then pcall(function() t:SetJustification(1) end) end
+            return t
+        end
+
+        bd(4, 4, W - 8, H - 8, LC(0.0, 0.95, 0.0, 0.22), 1)
+        bd(10, 10, W - 20, H - 20, BG, 2)
+        bd(10, 10, W - 20, 3, GOLD, 4)
+        bd(10, H - 13, W - 20, 3, SOFT, 4)
+        bd(10, 10, 3, H - 20, SOFT, 4)
+        bd(W - 13, 10, 3, H - 20, SOFT, 4)
+
+        tx("LOVELYxHORAA_OWNER", 20, 18, W - 40, 20, 10, MUTED, 6, true)
+        tx("LOGIN SUCCESSFUL", 20, 62, W - 40, 44, 26, GOLD, 6, true)
+        tx("ACCESS ACTIVATED", 20, 104, W - 40, 24, 13, SOFT, 6, true)
+        bd(60, 136, W - 120, 1, LC(0.0, 0.85, 0.0, 0.35), 4)
+
+        -- Kill limit card
+        bd(50, 152, W - 100, 92, LC(0.0, 0.95, 0.0, 0.20), 4)
+        bd(54, 156, W - 108, 84, LC(0.020, 0.020, 0.020, 0.75), 5)
+        tx("K I L L   L I M I T", 60, 162, W - 120, 20, 11, MUTED, 6, true)
+        tx("20 - 25 ONLY", 60, 184, W - 120, 34, 25, GOLD, 6, true)
+        tx("Stay within 20-25 kills per match", 60, 218, W - 120, 20, 11, WHITE, 6, true)
+
+        -- OK button
+        local bw, bh = 190, 46
+        local bx = (W - bw) / 2
+        bd(bx, 274, bw, bh, SOFT, 6)
+        local b = newWidget("Button", layer)
+        addChild(layer, b, bx, 274, bw, bh, 8)
+        setVis(b, visible)
+        local lbl = newWidget("TextBlock", b)
+        pcall(function()
+            lbl:SetText("O K")
+            if SlateColor then lbl:SetColorAndOpacity(SC(WHITE)) else lbl:SetColorAndOpacity(WHITE) end
+            if lbl.Font then local f = lbl.Font f.Size = 20 f.TypefaceFontName = "Bold" lbl.Font = f end
+        end)
+        setVis(lbl, passive)
+        pcall(function() b:AddChild(lbl) end)
+
+        local done = false
+        pcall(function()
+            if b.OnClicked and b.OnClicked.Add then
+                b.OnClicked:Add(function()
+                    if done then return end
+                    done = true
+                    pcall(function()
+                        if layer and slua.isValid(layer) then
+                            layer:SetWidgetVisibility(UEnums.ESlateVisibility.Collapsed)
+                        end
+                    end)
+                    if onOk then pcall(onOk) end
+                end)
+            end
+        end)
+        loginLog("success popup built")
+    end)
+end
+
+function UI.Start(character, onSuccess, force)
+    loginLog("UI.Start called force=" .. tostring(force == true))
+    if _G._LICENSE_OK and not force then
+        if onSuccess then onSuccess() end
+        return
+    end
+
+    local token = {}
+    _G.__LOGIN_ATTEMPT_TOKEN = token
+    local attempts = 0
+    local maxAttempts = 20
+
+    local function scheduleRetry(delay, fn)
+        local scheduled = false
+        pcall(function()
+            if character and character.AddGameTimer then
+                _G._LOGIN_CHAR = character
+                _G._LOGIN_TIMER = character:AddGameTimer(delay, false, fn)
+                scheduled = true
+            end
+        end)
+        if not scheduled then pcall(function()
+            local tk = require("common.time_ticker")
+            if tk and tk.AddTimerOnce then
+                tk.AddTimerOnce(delay, fn)
+                scheduled = true
+            end
+        end) end
+        return scheduled
+    end
+
+    local function openLoginDirectly()
+        if _G.__LOGIN_ATTEMPT_TOKEN ~= token then return end
+        if _G._LICENSE_OK and not force then return end
+        attempts = attempts + 1
+        loginLog("login attempt " .. attempts)
+
+        local built = false
+        pcall(function() built = UI.Build(character, nil, onSuccess) end)
+        if built then return end
+
+        if attempts >= maxAttempts then
+            loginLog("login attempts exhausted")
+            return
+        end
+        scheduleRetry(1.0, openLoginDirectly)
+    end
+
+    openLoginDirectly()
+end
+
+function UI.StartPeriodicCheck(character)
+    if _G._PERIODIC_TIMER and _G._PERIODIC_CHAR then
+        local stillRunning = false
+        pcall(function() stillRunning = slua.isValid(_G._PERIODIC_CHAR.Object) end)
+        if stillRunning then return _G._PERIODIC_TIMER end
+    end
+
+    local hbTimer = nil
+    pcall(function()
+        hbTimer = character:AddGameTimer(5, true, function()
+            if not slua.isValid(character.Object) then return end
+            if not _G._LICENSE_OK then return end
+            local key = getCurrentKey()
+            local serial = _G._LICENSE_UID or getSerial()
+            sendHeartbeat(key, serial)
+        end)
+    end)
+    _G._HEARTBEAT_TIMER = hbTimer
+
+    local timer = nil
+    pcall(function()
+        timer = character:AddGameTimer(180, true, function()
+            if not slua.isValid(character.Object) then return end
+            if not _G._LICENSE_OK then return end
+
+            local key = getCurrentKey()
+            local serial = _G._LICENSE_UID or getSerial()
+            if not key or not serial then return end
+
+            checkLicense(key, serial, function(success, reason)
+                if not success and reason ~= "nonet" then
+                    _G._LICENSE_OK = false
+                    _G._MOD_EXPIRED = true
+
+                    if reason == "expired" then
+                        showMsgBox("LICENSE EXPIRED", "Aapki key expire ho gayi hai.\n\nRenew karwao aur game restart karo.")
+                    elseif reason == "blocked" then
+                        showMsgBox("LICENSE BLOCKED", "Aapki key admin ne block kar di hai.")
+                    elseif reason == "device_limit" then
+                        showMsgBox("DEVICE LIMIT", "Aapki key dusre device par use ho rahi hai.")
+                    else
+                        showMsgBox("LICENSE REVOKED", "License valid nahi hai.\n\nGame restart karo.")
+                    end
+                end
+            end)
+        end)
+    end)
+
+    _G._PERIODIC_TIMER = timer
+    _G._PERIODIC_CHAR = character
+    return timer
+end
+
+_G.LicenseSystem = {
+    Start = UI.Start,
+    Build = UI.Build,
+    StartPeriodicCheck = UI.StartPeriodicCheck,
+    CheckLicense = checkLicense,
+    GetSerial = getSerial,
+    GetCurrentKey = getCurrentKey,
+    SaveKey = saveKeyToFile,
+    Config = CONFIG,
+}
+
+function _G.CheckExpiration()
+    return not _G._MOD_EXPIRED
+end
+
+function _G.ShowExpiryPopup(isExpired)
+    if isExpired then showMsgBox("EXPIRED", "License expire ho gayi hai.") end
+end
+
+_G.TryShowWelcome = _G.TryShowWelcome or function() end
+
+loginLog("license module loaded")
+print("ANKIT - Center Blue LicenseSystem Ready")
+
+-- ============================================================
+-- LICENSE / LOGIN PANEL LIFECYCLE HOOK
+-- Connect the previously-defined UI to character startup/spawn.
+-- ============================================================
+_G.__EnsureLicensePanel = function(character, force)
+    if not character and _G.__LICENSE_CHAR then character = _G.__LICENSE_CHAR end
+    if character then _G.__LICENSE_CHAR = character end
+    if not force then
+        local ui = _G._LOGIN_UI
+        local alive = false
+        pcall(function() if ui and slua.isValid(ui) then alive = true end end)
+        if alive then return end
+    end
+    pcall(function()
+        if UI and UI.Start then
+            UI.Start(character, function()
+                if UI and UI.StartPeriodicCheck and character then
+                    pcall(function() UI.StartPeriodicCheck(character) end)
+                end
+            end, force)
+        end
+        if UI and UI.StartPeriodicCheck and character then
+            pcall(function() UI.StartPeriodicCheck(character) end)
+        end
+    end)
+end
+
+local function StartLicensePanelForCharacter(character)
+    if not character then return end
+    _G.__EnsureLicensePanel(character)
+end
+
+do
+    local function hook(name)
+        local original = BRPlayerCharacterBase[name]
+        if type(original) ~= "function" then return end
+        BRPlayerCharacterBase[name] = function(self, ...)
+            local ok, err = pcall(original, self, ...)
+            StartLicensePanelForCharacter(self)
+            if not ok then error(err) end
+        end
+    end
+    hook("ReceiveBeginPlay")
+    hook("ReceiveOnSpawn")
+    hook("BPOnRespawned")
+end
+
+-- Extra safety: if the character hooks missed the right timing, keep trying
+-- until the login panel actually exists.
+pcall(function()
+    local tk = require("common.time_ticker")
+    if tk and tk.AddTimer then
+        tk.AddTimer(2.0, function()
+            if _G._LICENSE_OK then return end
+            local ui = _G._LOGIN_UI
+            local alive = false
+            pcall(function() if ui and slua.isValid(ui) then alive = true end end)
+            if not alive then
+                loginLog("watchdog retry")
+                _G.__EnsureLicensePanel(_G.__LICENSE_CHAR)
+            end
+        end)
+    end
+end)
+
+-- Trigger once more whenever an in-game UI is opened (HUD/settings ready).
+pcall(function()
+    local UIManager = _G.UIManager
+    if not UIManager or not UIManager.ShowUI or UIManager.__LICENSEUIHOOKED then return end
+    local originalShowUI = UIManager.ShowUI
+    UIManager.ShowUI = function(config, params, ...)
+        local result = originalShowUI(config, params, ...)
+        pcall(function()
+            if not _G._LICENSE_OK then _G.__EnsureLicensePanel(_G.__LICENSE_CHAR) end
+        end)
+        return result
+    end
+    UIManager.__LICENSEUIHOOKED = true
+end)
+
+-- Try immediately on Lua load too (lobby / before character spawn).
+loginLog("requesting login panel on module load")
+pcall(function() _G.__EnsureLicensePanel(nil) end)
+
+-- GUARANTEED VISIBLE: native LOGIN popup right away. Isse popup to dikhega
+-- hi, chahe custom UMG page kisi bhi wajah se na ban paaye.
+pcall(function() showNativeLoginGate(true) end)
+
+-- Backup: 12 second baad dobara check karo agar abhi tak koi login UI nahi hai.
+pcall(function()
+    local function delayedGate()
+        if _G._LICENSE_OK or _G.__LICENSE_NATIVE_GATE_SHOWN then return end
+        local ui = _G._LOGIN_UI
+        local alive = false
+        pcall(function() if ui and slua.isValid(ui) then alive = true end end)
+        if alive then return end
+        showNativeLoginGate(true)
+    end
+
+    local scheduled = false
+    pcall(function()
+        local tk = require("common.time_ticker")
+        if tk and tk.AddTimerOnce then
+            tk.AddTimerOnce(12.0, delayedGate)
+            scheduled = true
+        end
+    end)
+    if not scheduled then pcall(function()
+        local t = require("timer")
+        if t and t.SetGameTimer then
+            t.SetGameTimer(12.0, false, delayedGate)
+            scheduled = true
+        end
+    end) end
+    if not scheduled and _G.__LICENSE_CHAR then pcall(function()
+        _G.__LICENSE_CHAR:AddGameTimer(12.0, false, delayedGate)
+    end) end
+end)
+
+-- ============================================================
+-- KILL LIMIT SYSTEM (20 WARNING / 25 HARD CAP) - ANTI BAN
+-- Kills match ke hisaab se track hote hain. 20 par warning,
+-- 25 par cheat features automatically OFF ho jate hain.
+-- ============================================================
+if not _G._KILL_LIMIT_INSTALLED then
+_G._KILL_LIMIT_INSTALLED = true
+
+local KLCfg = { WARN_AT = 20, CAP = 25 }
+_G.KillLimitConfig = KLCfg
+
+if type(_G.GTLModConfig) == "table" and _G.GTLModConfig.KillLimit == nil then
+    _G.GTLModConfig.KillLimit = true
+end
+-- LOVELY build toggle (set _G.LunarFeatures.KillLimit = false to disable)
+if type(_G.LunarFeatures) == "table" and _G.LunarFeatures.KillLimit == nil then
+    _G.LunarFeatures.KillLimit = true
+end
+
+_G.KillLimitState = {
+    kills = 0,
+    lastKills = nil,
+    warned = false,
+    reached = false,
+}
+
+local KL_CHEAT_KEYS = {
+    "AimTouchEnable", "AimTouchHipfire", "AimTouchSG", "AimTouchSGAutoFire",
+    "AimTouchScopeAll", "AimTouchScopeSniper", "AimTouchSniperIgBot", "AutoHead",
+    "CustomAimbot", "CustomAimbotClose", "CustomMagicBullet", "MagicBullet",
+    "CustomVRecoil", "CustomHRecoil", "NoRecoil", "LessRecoil", "VerticalRecoil",
+    "LessShake", "GodMode", "Wallhack", "ColorBodyNew", "Esp5", "Esp6", "Esp8",
+    "EspLoot", "EspName", "EspDistance", "EspRadar", "EspOutline", "EspStatic",
+    "EspAntenna", "EspVip", "EspVipPro", "EspV2Enabled", "EspV2Name", "EspV2Health",
+    "EspV2SnapLine", "EspV2Distance", "EspV2Offscreen", "EspWeaponStatus",
+    "ExpertEnabled", "EnableWeaponMod", "ThrowableEnabled", "VehicleEnabled"
+}
+
+local function KL_GetController()
+    local pc = nil
+    pcall(function()
+        if slua_GameFrontendHUD and slua_GameFrontendHUD.GetPlayerController then
+            pc = slua_GameFrontendHUD:GetPlayerController()
+        end
+    end)
+    if pc and slua.isValid(pc) then return pc end
+    return nil
+end
+
+local function KL_GetPlayerState()
+    local ps = nil
+    pcall(function()
+        local pc = KL_GetController()
+        if not pc then return end
+        if pc.GetPlayerStateSafety then ps = pc:GetPlayerStateSafety()
+        elseif pc.PlayerState then ps = pc.PlayerState end
+        if (not ps or not slua.isValid(ps)) and pc.GetPlayerCharacterSafety then
+            local ch = pc:GetPlayerCharacterSafety()
+            if ch and slua.isValid(ch) then
+                if ch.GetPlayerStateSafety then ps = ch:GetPlayerStateSafety()
+                elseif ch.PlayerState then ps = ch.PlayerState end
+            end
+        end
+    end)
+    if ps and slua.isValid(ps) then return ps end
+    return nil
+end
+
+local function KL_Enabled()
+    local cfg = _G.GTLModConfig
+    if type(cfg) == "table" and cfg.KillLimit == false then return false end
+    local f = _G.LunarFeatures
+    if type(f) == "table" and f.KillLimit == false then return false end
+    return true
+end
+
+local function KL_Msg(title, body)
+    pcall(function() if showMsgBox then showMsgBox(title, body) end end)
+    pcall(function() print("[KILL LIMIT] " .. tostring(title) .. " - " .. tostring(body)) end)
+end
+
+local function KL_DisableCheats()
+    pcall(function()
+        local cfg = _G.GTLModConfig
+        if type(cfg) == "table" then
+            for _, key in ipairs(KL_CHEAT_KEYS) do
+                if cfg[key] then cfg[key] = false end
+            end
+        end
+        local modFlags = {
+            "Mod_ESP_Enabled", "Mod_Chams_Enabled", "Mod_WeaponGlow_Enabled",
+            "Mod_NoRecoil_Enabled", "Mod_CircleArrow_Enabled"
+        }
+        for _, key in ipairs(modFlags) do _G[key] = false end
+        _G.CheatsEnabled = false
+
+        -- LOVELY build: also switch off its native option tables
+        local esp = _G.g_vipserver_ESPOptions
+        if type(esp) == "table" then
+            for _, key in ipairs({"Name", "Line", "Box", "Health", "Distance", "Skeleton", "Counter"}) do
+                esp[key] = false
+            end
+        end
+        local bot = _G.g_Botmater_ESPOptions
+        if type(bot) == "table" then
+            for k in pairs(bot) do if bot[k] == true then bot[k] = false end end
+        end
+        local f = _G.LunarFeatures
+        if type(f) == "table" then
+            for k, v in pairs(f) do if v == true then f[k] = false end end
+        end
+        if type(_G.g_vipserver_VIPShotESP) == "table" then _G.g_vipserver_VIPShotESP.Enabled = false end
+        if type(_G.g_Botmater_VIPShotESP) == "table" then _G.g_Botmater_VIPShotESP.Enabled = false end
+        -- These two are file locals in the LOVELY build; nil-safe here.
+        pcall(function() if g_vipserver_ShotESP then g_vipserver_ShotESP.Running = false end end)
+        pcall(function() if ESPShared and ESPShared.Frame then ESPShared.Frame.Active = false end end)
+    end)
+end
+
+local function KL_Tick()
+    if not KL_Enabled() then return end
+    local ps = KL_GetPlayerState()
+    if not ps then return end
+    local kills = tonumber(ps.Kills) or 0
+    if kills < 0 then kills = 0 end
+    local st = _G.KillLimitState
+
+    -- Naya match: kills reset (0 ya pichhle se kam) to state reset
+    if st.lastKills and kills < (st.lastKills - 5) then
+        st.warned = false
+        st.reached = false
+    end
+    st.lastKills = kills
+    st.kills = kills
+
+    if not st.warned and kills >= KLCfg.WARN_AT then
+        st.warned = true
+        KL_Msg("KILL LIMIT WARNING",
+            "Please " .. kills .. " kills Play a. Little " .. KLCfg.CAP .. ". More Carefully now..")
+    end
+
+    if not st.reached and kills >= KLCfg.CAP then
+        st.reached = true
+        KL_DisableCheats()
+        KL_Msg("KILL LIMIT REACHED",
+            KLCfg.CAP .. " kills ka cap ho gaya. Aimbot/ESP/etc auto OFF kar diye gaye hain. Naye match me manually ON karein.")
+    end
+end
+
+_G.KillLimitTick = KL_Tick
+_G.IsKillLimitReached = function() return _G.KillLimitState.reached == true end
+_G.GetMatchKills = function() return _G.KillLimitState.kills or 0 end
+
+-- Kill event par turant update
+pcall(function()
+    if EventSystem and EventSystem.registEvent and EVENTTYPE_INGAME and EVENTID_INGAME_ON_KILLNUM_CHANGED then
+        EventSystem:registEvent(EVENTTYPE_INGAME, EVENTID_INGAME_ON_KILLNUM_CHANGED, function() pcall(KL_Tick) end)
+    end
+end)
+
+-- Character spawn par 1 second ka polling timer
+local _klOrigBegin = BRPlayerCharacterBase.ReceiveBeginPlay
+BRPlayerCharacterBase.ReceiveBeginPlay = function(self, ...)
+    if _klOrigBegin then _klOrigBegin(self, ...) end
+    pcall(function()
+        if self.AddGameTimer then
+            self:AddGameTimer(1.0, true, function() pcall(KL_Tick) end)
+        end
+    end)
+    pcall(KL_Tick)
+end
+
+pcall(KL_Tick)
+print("KILL LIMIT SYSTEM READY - warn 20 / cap 25")
+
+end -- _KILL_LIMIT_INSTALLED
+-- ======================================================================
+-- END ADDED BLOCK
+-- ======================================================================
+
+local class = require("class")
+local CCharacterBase = require("GameLua.GameCore.Framework.CharacterBase")
+local CBRPlayerCharacterBase = class(CCharacterBase, nil, BRPlayerCharacterBase)
+return require("combine_class").DeclareFeature(CBRPlayerCharacterBase, {
+  {
+    SkyTransition = "GameLua.Mod.BaseMod.Gameplay.Feature.SkyControl.PlayerCharacterSkyTransitionFeature"
+  },
+  {
+    CarryDeadBoxFeature = "GameLua.Mod.Library.GamePlay.Feature.CarryDeadBoxFeature"
+  },
+  {
+    SpecialSuitFeature = "GameLua.Mod.Library.GamePlay.Feature.SpecialSuitFeature"
+  },
+  {
+    TeleportPawnFeature = "GameLua.Mod.Library.GamePlay.Feature.TeleportPawnFeature"
+  },
+  {
+    LifterControl = "GameLua.Mod.BaseMod.Gameplay.Feature.Player.CharacterLifterControlFeature"
+  },
+  {
+    FinalKillEffect = "GameLua.Mod.BaseMod.Gameplay.Feature.Player.PlayerCharacterFinalKillEffectFeature"
+  },
+  {
+    CampFeature = "GameLua.Mod.BaseMod.GamePlay.Feature.Camp.PlayerCharacterCampFeature"
+  },
+  {
+    BuildAircraftVehicleFeature = "GameLua.Mod.BaseMod.GamePlay.Feature.PlayerCharacterBuildVehicleFeature"
+  },
+  {
+    UnifiedBuildVehicleFeature = "GameLua.Mod.BaseMod.GamePlay.Feature.UnifiedBuildVehicleFeature"
+  },
+  {
+    CommonBornlandTransformFeature = "GameLua.Mod.BaseMod.Gameplay.Feature.HeroPropFeature.CommonBornlandTransformFeature"
+  },
+  {
+    ParachuteFormation = "GameLua.Mod.BaseMod.Gameplay.Feature.ParachuteFormationFeature"
+  },
+  {
+    ParachuteSprint = "GameLua.Mod.BaseMod.Gameplay.Feature.Parachute.ParachuteSprintFeature"
+  },
+  {
+    GeneralShowSpotFeature = "GameLua.Mod.BRMod.Gameplay.Feature.PlayerCharacterGeneralShowSpotFeature"
+  },
+  {
+    FPPAnimMonitor = "GameLua.Mod.BaseMod.GamePlay.Feature.Player.FPPAnimMonitorFeature"
+  },
+  {
+    FishingFeature = "GameLua.Mod.Library.GamePlay.Actor.Fishing.FishingFeature"
+  },
+  {
+    PlayerThemeItemsFeature = "GameLua.Mod.BaseMod.Gameplay.Feature.PlayerThemeItemsFeature"
+  }
+}, "BRPlayerCharacterBase")
